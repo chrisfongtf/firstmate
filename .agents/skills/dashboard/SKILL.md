@@ -1,6 +1,6 @@
 ---
 name: dashboard
-description: Render a single browsable HTML dashboard page combining a plain-language changelog of completed work with a "Currently in progress" section for live work. Use when the captain invokes /dashboard or asks for a changelog, a status dashboard, a history of what shipped, "what have we done lately", or a browsable report combining past and current work. Reuses fm-bearings-snapshot.sh for fleet state (never a parallel gatherer), cross-references backlog files for real per-item dates and project names, composes each item as one plain-language sentence following AGENTS.md section 9's vocabulary, and writes data/dashboard.html for the captain to open directly in a browser; read-mostly, mutates no task state, and is never published as an Artifact since it carries internal project detail.
+description: Render a single browsable dashboard page combining a plain-language changelog of completed work with a "Currently in progress" section for live work, published by default as a private Claude Artifact (data/dashboard.html as the local-file fallback when the Artifact tool is unavailable or publishing fails). Use when the captain invokes /dashboard or asks for a changelog, a status dashboard, a history of what shipped, "what have we done lately", or a browsable report combining past and current work. Reuses fm-bearings-snapshot.sh for fleet state (never a parallel gatherer), cross-references backlog files for real per-item dates and project names, and composes each item as one plain-language sentence following AGENTS.md section 9's vocabulary; read-mostly, mutates no task state beyond its own single output.
 user-invocable: true
 metadata:
   internal: true
@@ -8,10 +8,11 @@ metadata:
 
 # dashboard
 
-Render one browsable HTML page that reads as a single fleet dashboard: a "Currently in progress" section for live work, followed by a historical changelog grouped by project and date.
+Render one browsable page that reads as a single fleet dashboard: a "Currently in progress" section for live work, followed by a historical changelog grouped by project and date.
 This is deliberately one combined page, not a narrow changelog and a separate status report - the captain wants a dashboard, and splitting it into two outputs would defeat that.
+Publish it by default as a private Claude Artifact; fall back to a local `data/dashboard.html` file only when the `Artifact` tool is unavailable in this session or the publish call fails.
 This skill is read-mostly.
-It reads fleet state and backlog files and writes exactly one HTML file.
+It reads fleet state and backlog files and produces exactly one output (the Artifact, or as a fallback, the single local file).
 It never tears down a task, merges a PR, dispatches new work, or mutates any task state as a side effect of producing the page.
 
 ## What it does
@@ -50,20 +51,40 @@ It never tears down a task, merges a PR, dispatches new work, or mutates any tas
    If the captain's ask or context suggests wanting a fuller picture, you may additionally query `gh-axi pr list --state merged` (or equivalent) per registered project for merged PRs the backlog didn't track, translated the same plain-language way and merged into the same project/date grouping.
    Treat this as optional depth, not a requirement - do not block finishing the page on it, and do not build a new persistent script for it.
 
-6. **Write one static local HTML file and tell the captain where it is.**
-   Write the complete page to `data/dashboard.html`, overwriting any existing copy (this is a full current snapshot, not an incremental diff).
-   This file is a local artifact the captain opens directly in a browser - it is NOT published with the `Artifact` tool, because it carries internal project and task detail not meant for external sharing.
-   Tell the captain the local path so they can open it; do not attempt to serve or browser-navigate to it yourself unless asked to verify the render.
+6. **Compose the page content ONCE as a body fragment - this is the single source of truth for both output paths.**
+   Build one HTML fragment containing a `<title>Firstmate Dashboard</title>` tag, an inline `<style>` block (tokens below), and the visible content (masthead, "Currently in progress", "Changelog").
+   Do not wrap it in `<!doctype html>`, `<html>`, `<head>`, or `<body>` tags at this stage - those differ per output path (step 7) and a stray `<head>` breaks the Artifact tool's own wrapping.
+   Escape every piece of fleet-derived text (titles, project names, PR URLs) as HTML; none of it is trusted markup.
 
-## Rendering
+7. **Publish: Artifact by default, local file only as a fallback.**
+   Load the `artifact-design` skill once per session before the first publish call, for its tool-usage mechanics (self-contained HTML, the favicon requirement, the CSP that blocks external fonts/CDNs) - the design tokens below are already the settled output of that skill's design-plan process, so you do not need to redo the design exercise itself, just apply them.
+   - **Default path:** call the `Artifact` tool directly on the fragment from step 6 (no wrapping needed - Artifact wraps it).
+     Use `title` "Firstmate Dashboard" (already set via the fragment's own `<title>` tag, so the parameter is redundant but harmless), a one-sentence `description` such as "A live snapshot of what's in progress and what's shipped, grouped by project.", and `favicon` 🧭 (a compass).
+     Keep that exact emoji on every future redeploy; only change it on a hard pivot in what this page is about, per the `Artifact` tool's own stability rule.
+     Do not pass `capabilities` - this is a static snapshot, not a live-updating page.
+     Reuse the same file path for every dashboard render within one session (a fixed name in your scratchpad directory) so repeat runs in the same conversation redeploy the same Artifact URL instead of minting a new one each time.
+     If the captain instead asks you to update a previously-published dashboard from an earlier conversation, pass its URL via the `url` parameter (find it with `action: "list"` if you don't have it) rather than starting a fresh one.
+     Artifacts publish privately by default, which already satisfies the internal-detail caution this skill previously handled by refusing to publish at all; sharing the link further is the captain's own call, not something this skill decides.
+   - **Fallback path:** if the `Artifact` tool is not available in this session, or the publish call errors, wrap the SAME fragment in `<!doctype html><html><head>...</head><body>...</body></html>` and write it to `data/dashboard.html`, overwriting any existing copy (this is a full current snapshot, not an incremental diff).
+     Tell the captain the local path so they can open it; do not attempt to serve or browser-navigate to it yourself unless asked to verify the render.
+   - Either way, tell the captain plainly what happened: the Artifact URL, or the local file path and why that path was taken (so a captain expecting a link understands why they got a path instead).
 
-- Single self-contained HTML file: inline `<style>`, no external assets, no network calls at view time.
-- Structure: a short header (page title, generation time, the thin-history note when applicable), then "Currently in progress" grouped by project, then the historical changelog grouped by project and date.
-- Keep styling clean, readable, and simple - this is an internal tool, not a polished product surface. A plain sans-serif stack, generous line-height, clear section/date headings, and a simple light/dark pair via `prefers-color-scheme` are enough; do not over-invest in visual design.
-- Escape every piece of fleet-derived text (titles, project names, PR URLs) as HTML; none of it is trusted markup.
+## Design tokens
+
+Applied to every render, so every invocation looks the same rather than re-deriving a design each time.
+This is a utilitarian internal dashboard, not an editorial page - polished, not flashy.
+
+- **Color** (define as `:root` custom properties; redefine the same set under `@media (prefers-color-scheme: dark)` AND under `:root[data-theme="dark"]` / `:root[data-theme="light"]`, since the Artifact viewer's theme toggle stamps `data-theme` and must win in both directions over the media query): `--ink` (near-black/near-white text), `--paper` (page background, a cool-tinted neutral - not warm cream), `--panel` (card background), `--line` (hairline borders), `--marine` (the one accent - a deep marine blue, lighter in dark mode for contrast), `--flag` plus `--flag-bg` (a separate amber semantic tone for "needs your call" / "waiting to start" tags - distinct from the accent so a flag reads as status, not brand).
+- **Type**: a serif display face (`ui-serif, "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif`) for the page title and each project heading only; a sans body face (`ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`) for every sentence; `font-variant-numeric: tabular-nums` on the generated timestamp and date headings.
+  System stacks only - the Artifact CSP blocks font CDNs, and a webfont would need an inlined `@font-face` data URI on every single render, which is unnecessary weight for a page an agent recomposes from scratch each time.
+- **Layout**: a single reading column (`max-width: 42rem`), laid out with `flex`/`gap` rather than per-element margins.
+  Each project is one bordered card (`--panel` background, `--line` border, minimal radius - a crisp ledger feel, not a rounded bubble) with its heading underlined in `--marine`.
+  A masthead carries the page title, the generation timestamp, and the thin-history note when applicable, and every heading gets `text-wrap: balance`.
+- Keep it readable and simple; do not add a hero, decorative imagery, or animation - this page is scanned for status, not read for impression.
 
 ## Supervision discipline
 
 This skill is read-mostly, exactly like `bearings`.
-Do not tear down a task, merge a PR, dispatch queued work, or mutate any `state/` or `data/` file other than the single `data/dashboard.html` file as a side effect of producing the page.
+Do not tear down a task, merge a PR, dispatch queued work, or mutate any `state/` or `data/` file other than the single fallback `data/dashboard.html` file as a side effect of producing the page.
+Publishing the default Artifact is not an escalation-worthy action - Artifacts are private by default, which is what makes this a safe default in the first place; do not ask before publishing, but never take the further step of sharing the link yourself.
 If the underlying state suggests an action - a decision pending, a PR ready to merge - name it plainly in the page and let the captain act on it from there; this skill never acts on it.
