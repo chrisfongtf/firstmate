@@ -33,6 +33,7 @@ It never tears down a task, merges a PR, dispatches new work, or mutates any tas
    - If a landed id's row is missing from the live `data/backlog.md` (or a secondmate's), the tasks-axi markdown backend may already have archived it past `done_keep` (see `.tasks.toml`'s `[markdown].archive` path, typically `data/done-archive.md`); check that archive file with the same row shape before giving up.
    - `tasks-axi show <id>` (or `--json` if supported by the installed version) is an equivalent per-id fallback when a direct file read is unavailable, but prefer the direct backlog read - one file read per home beats one process spawn per item.
    - If a date genuinely cannot be found, place the item in an "undated" bucket at the end of its project group rather than guessing.
+   - A synthetic/diagnostic pseudo-entry that `fm-bearings-snapshot.sh` emits for a fleet-health gap - identifiable by a parenthesized, non-lookupable id such as `gates` id `"(main-inventory)"` (main backlog invalid) or `secondmates` id `"(registry)"` (registry unreadable) - has no real backlog row to cross-reference; skip the lookup for it entirely rather than guessing a project or date.
 
 3. **Compose the plain-language write-up - this step is where your judgment matters, same division of labor as `bearings`: the script gathers raw facts, you do the translation.**
    Rewrite every item into ONE short, plain-language sentence a non-technical reader would understand.
@@ -45,6 +46,8 @@ It never tears down a task, merges a PR, dispatches new work, or mutates any tas
    In-progress items: one heading per project, listing each live item as a plain sentence; an item whose only open state is a captain decision is still shown here, phrased as waiting on a decision, not omitted.
    A `gates` item belongs in this same "Currently in progress" section, under its project heading alongside the active work: render it as one brief plain-language sentence naming what it's waiting on (derived from `blocked_by`/`reason`, translated per AGENTS.md section 9 - no ids, no internal jargon), with no date since it hasn't started.
    If the fleet's tracked history is only a few days old, the historical section will be thin - say so briefly in the page (e.g. "Tracked history starts a few days ago; this list will grow.") rather than treating a short list as a bug.
+   A synthetic/diagnostic pseudo-entry (see step 2's carve-out) does not get a project heading or a place in either grouping - it has no real project to attach to.
+   Instead, fold it into one brief plain-language note near the top of the page, alongside the existing thin-history note, stating in plain terms that some local fleet state could not be read - do not invent a project heading or fake repo name for it.
 
 5. **Nice-to-have: deeper merged-PR history via `gh-axi`/`gh`, only if time and API cost justify it.**
    The backlog-derived history above is the required baseline for a first version.
