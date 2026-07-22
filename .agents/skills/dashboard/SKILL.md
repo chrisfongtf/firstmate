@@ -23,10 +23,10 @@ It never tears down a task, merges a PR, dispatches new work, or mutates any tas
    Do not hand-probe `fm-fleet-snapshot.sh` or reimplement backlog parsing; the bearings projection is this repo's single owner of that gathering step.
 
 2. **Cross-reference real dates and project names, since the bearings projection intentionally drops them.**
-   `landed` entries carry `{id, what, artifact, owner}` and `in_flight` entries carry `{id, kind, state, doing}` - neither carries the project (repo) name or a real date, because the bearings projection bounds and drops fields it doesn't need for a "pick up where I left off" read.
+   `landed` entries carry `{id, what, artifact, owner}`, `in_flight` entries carry `{id, kind, state, doing}`, and `gates` entries carry `{id, title, blocked_by, reason, owner}` - none of them carry the project (repo) name or (for gates) any date, because the bearings projection bounds and drops fields it doesn't need for a "pick up where I left off" read.
    For each item you want to place in a project group or a date bucket:
-   - If `owner` (landed) is `"(main)"`, or the item is a main `in_flight` row, read this home's `data/backlog.md` directly and find the row for that id (`- [ ] <id> - ... (repo: X) ...` or `- [x] <id> - ... (repo: X) ... (merged|done|reported YYYY-MM-DD)`).
-     Take the project name from its `repo:` token and the date from the trailing `merged`/`done`/`reported` word (`since` for an in-flight row).
+   - If `owner` (landed, gates) is `"(main)"`, or the item is a main `in_flight` row, read this home's `data/backlog.md` directly and find the row for that id (`- [ ] <id> - ... (repo: X) ...` or `- [x] <id> - ... (repo: X) ... (merged|done|reported YYYY-MM-DD)`).
+     Take the project name from its `repo:` token and the date from the trailing `merged`/`done`/`reported` word (`since` for an in-flight row); a `gates` row needs only the `repo:` token, no date, since it has not started.
    - If `owner` names a registered secondmate, resolve that secondmate's home path from the `home:` token in its `data/secondmates.md` registry line, then read `<home>/data/backlog.md` the same way.
      For a secondmate `in_flight` row whose `doing` string names active children (`child-id: doing text; ...`), cross-reference each named child id against that same secondmate home's own backlog "In flight" section for its project.
    - If a landed id's row is missing from the live `data/backlog.md` (or a secondmate's), the tasks-axi markdown backend may already have archived it past `done_keep` (see `.tasks.toml`'s `[markdown].archive` path, typically `data/done-archive.md`); check that archive file with the same row shape before giving up.
@@ -42,6 +42,7 @@ It never tears down a task, merges a PR, dispatches new work, or mutates any tas
 4. **Group and order: by project, then by date, newest first.**
    Historical items: one heading per project, then a dated sub-grouping newest-first within it (use the real date from step 2, not the generation date).
    In-progress items: one heading per project, listing each live item as a plain sentence; an item whose only open state is a captain decision is still shown here, phrased as waiting on a decision, not omitted.
+   A `gates` item belongs in this same "Currently in progress" section, under its project heading alongside the active work: render it as one brief plain-language sentence naming what it's waiting on (derived from `blocked_by`/`reason`, translated per AGENTS.md section 9 - no ids, no internal jargon), with no date since it hasn't started.
    If the fleet's tracked history is only a few days old, the historical section will be thin - say so briefly in the page (e.g. "Tracked history starts a few days ago; this list will grow.") rather than treating a short list as a bug.
 
 5. **Nice-to-have: deeper merged-PR history via `gh-axi`/`gh`, only if time and API cost justify it.**
