@@ -2536,7 +2536,7 @@ SH
   if ! (
     PATH="$dir/grep-bin:$fb:$PATH" \
       FM_HERDR_RESPONSES="$dir/responses" FM_HERDR_LOG="$dir/log" FM_HERDR_SCRIPT_STATUS=1 \
-      bash -c '. "$0/bin/backends/herdr.sh"; fm_backend_herdr_events_capable synthetic-session' "$ROOT"
+      bash -c 'trap '\'''\'' PIPE; . "$0/bin/backends/herdr.sh"; fm_backend_herdr_events_capable synthetic-session' "$ROOT"
   ) 2>"$err"; then
     fail "large-schema capability detection should succeed"
   fi
