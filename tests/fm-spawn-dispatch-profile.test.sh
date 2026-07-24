@@ -253,6 +253,117 @@ test_malformed_dispatch_config_allows_fully_explicit_spawn() {
   pass "a broken dispatch file cannot strand spawns that pin every profile axis"
 }
 
+enable_mixed_harness_default_array() {
+  local home=$1
+  printf '%s\n' '{"rules":[{"when":"current events","use":{"harness":"grok"}}],"default":[{"harness":"codex","model":"gpt-5.5","effort":"medium"},{"harness":"pi","model":"anthropic/claude-sonnet-5","effort":"medium"}]}' \
+    > "$home/config/crew-dispatch.json"
+}
+
+# Quota that makes the unfiltered selector prefer the pi/anthropic candidate, so any
+# run that inherits codex axes proves the harness filter ran before selection.
+make_pi_favouring_quota_bin() {
+  local case_dir=$1 quota="$1/quota.json"
+  cat > "$quota" <<'JSON'
+{"schemaVersion":2,"providers":[{"provider":"claude","state":{"status":"fresh"},"windows":[{"id":"five_hour","kind":"session","percentRemaining":90}]},{"provider":"codex","state":{"status":"fresh"},"windows":[{"id":"five_hour","kind":"session","percentRemaining":10}]}]}
+JSON
+  cat > "$case_dir/quota-axi" <<JSON
+#!/usr/bin/env bash
+cat '$quota'
+JSON
+  chmod +x "$case_dir/quota-axi"
+  printf '\000\000\000\000' > "$case_dir/random"
+  printf '%s\n' "$case_dir/quota-axi"
+}
+
+test_pinned_harness_filters_mixed_default_array_deterministically() {
+  local rec id out status launch quota_axi
+  rec=$(make_spawn_case profile-array-pinned claude \
+    profile-array-pinned-z22a profile-array-pinned-z22b profile-array-pinned-z22c)
+  read_case_record "$rec"
+  enable_mixed_harness_default_array "$HOME_DIR"
+  quota_axi=$(make_pi_favouring_quota_bin "$CASE_DIR")
+
+  for id in profile-array-pinned-z22a profile-array-pinned-z22b profile-array-pinned-z22c; do
+    out=$(FM_DISPATCH_RANDOM_SOURCE="$CASE_DIR/random" FM_DISPATCH_QUOTA_AXI="$quota_axi" \
+      run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" \
+      "$id" "$PROJ_DIR" --harness codex)
+    status=$?
+    expect_code 0 "$status" "pinned harness against a mixed default array should spawn"
+    assert_contains "$out" "contains rules" "every pinned-harness run should report the skipped rules"
+    assert_contains "$out" "spawned $id harness=codex" "pinned harness was not honored"
+    assert_meta_profile "$HOME_DIR/state/$id.meta" codex gpt-5.5 medium
+    launch=$(cat "$LAUNCH_LOG")
+    assert_contains "$launch" "codex --model 'gpt-5.5' -c 'model_reasoning_effort=\"medium\"'" \
+      "pinned harness did not inherit the matching default profile's axes"
+    assert_not_contains "$launch" "anthropic/claude-sonnet-5" \
+      "a non-matching default entry's model must never reach the launch"
+  done
+  pass "a pinned harness filters a mixed default array to its own profile on every run"
+}
+
+test_pinned_harness_absent_from_default_array_inherits_nothing() {
+  local rec id out status launch quota_axi
+  rec=$(make_spawn_case profile-array-nomatch claude \
+    profile-array-nomatch-z23a profile-array-nomatch-z23b)
+  read_case_record "$rec"
+  enable_mixed_harness_default_array "$HOME_DIR"
+  quota_axi=$(make_pi_favouring_quota_bin "$CASE_DIR")
+
+  for id in profile-array-nomatch-z23a profile-array-nomatch-z23b; do
+    out=$(FM_DISPATCH_RANDOM_SOURCE="$CASE_DIR/random" FM_DISPATCH_QUOTA_AXI="$quota_axi" \
+      run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" \
+      "$id" "$PROJ_DIR" --harness claude)
+    status=$?
+    expect_code 0 "$status" "a pinned harness absent from the default array should still spawn"
+    assert_not_contains "$out" "contains rules" "nothing was inherited, so no rules-skipped notice belongs here"
+    assert_contains "$out" "spawned $id harness=claude" "pinned harness was not honored"
+    assert_meta_profile "$HOME_DIR/state/$id.meta" claude default default
+    launch=$(cat "$LAUNCH_LOG")
+    assert_not_contains "$launch" "gpt-5.5" "a non-matching default entry's model must never reach the launch"
+    assert_not_contains "$launch" "anthropic/claude-sonnet-5" \
+      "a non-matching default entry's model must never reach the launch"
+  done
+  pass "a pinned harness with no matching default candidate inherits nothing on every run"
+}
+
+test_malformed_dispatch_config_allows_pinned_opencode_without_effort() {
+  local rec id out status launch
+  id=profile-malformed-opencode-z24
+  rec=$(make_spawn_case profile-malformed-opencode claude "$id")
+  read_case_record "$rec"
+  printf '%s\n' '{"default":' > "$HOME_DIR/config/crew-dispatch.json"
+
+  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" \
+    "$id" "$PROJ_DIR" --harness opencode --model anthropic/claude-sonnet-5)
+  status=$?
+  expect_code 0 "$status" "opencode has no effort axis, so harness plus model is fully pinned"
+  assert_contains "$out" "warning: config/crew-dispatch.json is malformed" \
+    "fully pinned opencode spawn did not warn about the broken dispatch file"
+  assert_contains "$out" "spawned $id harness=opencode" "fully pinned opencode spawn did not use its explicit harness"
+  assert_meta_profile "$HOME_DIR/state/$id.meta" opencode anthropic/claude-sonnet-5 default
+  launch=$(cat "$LAUNCH_LOG")
+  assert_contains "$launch" "opencode --model 'anthropic/claude-sonnet-5' --prompt" \
+    "fully pinned opencode launch lost its model flag"
+  pass "opencode plus a model counts as fully pinned because opencode has no effort axis"
+}
+
+test_malformed_dispatch_config_refuses_partially_pinned_spawn() {
+  local rec id out status
+  id=profile-malformed-partial-z25
+  rec=$(make_spawn_case profile-malformed-partial claude "$id")
+  read_case_record "$rec"
+  printf '%s\n' '{"default":' > "$HOME_DIR/config/crew-dispatch.json"
+
+  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" \
+    "$id" "$PROJ_DIR" --harness codex --model gpt-5)
+  status=$?
+  expect_code 1 "$status" "codex still has an unpinned effort axis, so the broken default must refuse"
+  assert_contains "$out" "error: config/crew-dispatch.json is malformed" \
+    "partially pinned spawn was not refused explicitly"
+  assert_absent "$HOME_DIR/state/$id.meta" "refused spawn should not publish meta"
+  pass "a harness that still has an open axis is refused while the dispatch file is broken"
+}
+
 test_malformed_dispatch_config_allows_raw_launch_command() {
   local rec id out status launch
   id=profile-malformed-raw-z21
@@ -568,9 +679,13 @@ test_grok_omits_invalid_xhigh_reasoning_effort
 test_opencode_threads_model_and_ignores_effort_axis
 test_pi_threads_model_and_max_effort
 test_quota_selected_default_array_reaches_spawn
+test_pinned_harness_filters_mixed_default_array_deterministically
+test_pinned_harness_absent_from_default_array_inherits_nothing
 test_batch_forwards_shared_profile_flags
 test_malformed_dispatch_config_refuses_unprofiled_spawn
 test_malformed_dispatch_config_allows_fully_explicit_spawn
+test_malformed_dispatch_config_allows_pinned_opencode_without_effort
+test_malformed_dispatch_config_refuses_partially_pinned_spawn
 test_malformed_dispatch_config_allows_raw_launch_command
 test_active_dispatch_profile_does_not_block_secondmate_launch
 

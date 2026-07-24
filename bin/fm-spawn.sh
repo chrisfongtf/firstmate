@@ -52,12 +52,14 @@
 #   even when they select different backends.
 #   A crewmate/scout spawn applies the concrete `default` profile from
 #   config/crew-dispatch.json to each axis it did not pin itself, inheriting model and
-#   effort only when the resolved harness is the default's own harness. It never
-#   evaluates natural-language `rules`; when rules exist and any axis was filled from
-#   the default, it emits a stderr notice. A malformed or selector-invalid dispatch
+#   effort only when the resolved harness is the default's own harness; an already
+#   pinned harness pre-filters a default array to that harness so the inherited axes
+#   never depend on quota scoring across mixed harnesses. It never evaluates
+#   natural-language `rules`; when rules exist and any axis was filled from the
+#   default, it emits a stderr notice. A malformed or selector-invalid dispatch
 #   config refuses the spawn instead of silently falling back to an unprofiled launch,
-#   but a raw launch command or a spawn that already pins harness, model, and effort
-#   never consults the default and proceeds with a stderr warning. A --secondmate
+#   but a raw launch command or a spawn that already pins every axis its harness can
+#   use never consults the default and proceeds with a stderr warning. A --secondmate
 #   spawn is exempt and resolves the SECONDMATE
 #   harness (config/secondmate-harness -> config/crew-harness -> own), so the
 #   secondmate-vs-crewmate split is DURABLE across every respawn (recovery,
@@ -406,20 +408,98 @@ else
 fi
 [ -z "$HARNESS_ARG" ] || ARG3=$HARNESS_ARG
 
+shell_quote() {
+  printf "'"
+  printf '%s' "$1" | sed "s/'/'\\\\''/g"
+  printf "'"
+}
+
+model_flag_for_harness() {
+  local harness=$1 model=$2
+  [ -n "$model" ] && [ "$model" != default ] || return 0
+  case "$harness" in
+    claude|codex|opencode|pi|grok)
+      printf -- '--model %s ' "$(shell_quote "$model")"
+      ;;
+  esac
+}
+
+effort_flag_for_harness() {
+  local harness=$1 effort=$2
+  [ -n "$effort" ] && [ "$effort" != default ] || return 0
+  case "$harness" in
+    claude)
+      case "$effort" in
+        low|medium|high|xhigh|max) printf -- '--effort %s ' "$(shell_quote "$effort")" ;;
+      esac
+      ;;
+    codex)
+      # The installed codex config schema uses model_reasoning_effort, and the
+      # bundled model catalog advertises low|medium|high|xhigh. Omit max rather
+      # than passing an unsupported value.
+      case "$effort" in
+        low|medium|high|xhigh) printf -- '-c %s ' "$(shell_quote "model_reasoning_effort=\"$effort\"")" ;;
+      esac
+      ;;
+    grok)
+      # grok exposes both --effort and --reasoning-effort; firstmate's profile
+      # axis is the reasoning knob. As of grok 0.2.99, --reasoning-effort accepts
+      # only low|medium|high and rejects both xhigh and max, so omit those rather
+      # than passing a known-bad value.
+      case "$effort" in
+        low|medium|high) printf -- '--reasoning-effort %s ' "$(shell_quote "$effort")" ;;
+      esac
+      ;;
+    pi)
+      # Pi 0.80.6 accepts the full shared effort vocabulary, including max, through
+      # its --thinking flag.
+      case "$effort" in
+        low|medium|high|xhigh|max) printf -- '--thinking %s ' "$(shell_quote "$effort")" ;;
+      esac
+      ;;
+    # opencode's interactive `opencode --prompt` launch has a verified --model
+    # flag but no verified effort flag. Its `opencode run --variant` flag belongs
+    # to a different, non-interactive launch mode, so fm-spawn does not pass it.
+  esac
+}
+
+# Whether a harness can consume each profile axis at all, derived from the flag
+# builders above so there is no second per-harness capability list to drift. An
+# axis the harness cannot use (opencode's effort) is never something the dispatch
+# default could usefully fill.
+harness_uses_model_axis() {
+  [ -n "$(model_flag_for_harness "$1" fm-axis-probe)" ]
+}
+
+harness_uses_effort_axis() {
+  local harness=$1 candidate
+  for candidate in low medium high xhigh max; do
+    if [ -n "$(effort_flag_for_harness "$harness" "$candidate")" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
 # Apply only the concrete dispatch default for crewmate and scout spawns. The
 # natural-language rules remain firstmate's responsibility: this path deliberately
 # does not inspect their `when` text or attempt any heuristic match.
 #
-# The default is consulted only when an axis is still missing. A raw launch command
-# is an explicit whole-launch escape hatch, and a spawn that already pins harness,
-# model, and effort needs nothing from the file - both proceed even when the file is
-# unusable, so a typo in this local, hand-edited file can never strand every spawn.
+# The default is consulted only when an axis the resolved harness can actually use
+# is still missing. A raw launch command is an explicit whole-launch escape hatch,
+# and a spawn that already pins every usable axis needs nothing from the file - both
+# proceed even when the file is unusable, so a typo in this local, hand-edited file
+# can never strand every spawn.
+#
 # Model and effort are inherited only when the resolved harness IS the default's
 # harness: dispatch models and accepted effort vocabularies are harness-specific, so
-# merging them onto a different explicitly chosen harness would build an invalid launch.
+# merging them onto a different explicitly chosen harness would build an invalid
+# launch. When the harness is already pinned, the candidate set handed to the
+# selector is pre-filtered to that harness, so a mixed-harness default array cannot
+# make inheritance depend on which entry quota scoring happened to pick.
 apply_dispatch_default() {
   local file="$CONFIG/crew-dispatch.json" rules_present has_default default_json
-  local profile default_harness default_model default_effort
+  local candidates_json matched_json profile default_harness default_model default_effort
   local needs_default=1 filled_from_default=0 problem=
   [ "$KIND" != secondmate ] || return 0
   [ -f "$file" ] || return 0
@@ -427,8 +507,14 @@ apply_dispatch_default() {
   case "$ARG3" in
     *' '*) needs_default=0 ;;
     *)
-      if [ -n "$ARG3" ] && [ "$MODEL_SET" -ne 0 ] && [ "$EFFORT_SET" -ne 0 ]; then
+      if [ -n "$ARG3" ]; then
         needs_default=0
+        if [ "$MODEL_SET" -eq 0 ] && harness_uses_model_axis "$ARG3"; then
+          needs_default=1
+        fi
+        if [ "$EFFORT_SET" -eq 0 ] && harness_uses_effort_axis "$ARG3"; then
+          needs_default=1
+        fi
       fi
       ;;
   esac
@@ -446,7 +532,7 @@ apply_dispatch_default() {
   fi
   if [ -n "$problem" ]; then
     if [ "$needs_default" -eq 0 ]; then
-      echo "warning: $problem; this spawn pins every profile axis explicitly so it proceeds unprofiled, but no dispatch default can be applied to any spawn until the file is fixed or removed" >&2
+      echo "warning: $problem; this spawn already pins every profile axis its harness can use so it proceeds unprofiled, but no dispatch default can be applied to any spawn until the file is fixed or removed" >&2
       return 0
     fi
     echo "error: $problem; refusing crewmate/scout spawn instead of silently falling back to an unprofiled launch" >&2
@@ -469,7 +555,24 @@ apply_dispatch_default() {
     echo "error: config/crew-dispatch.json default could not be parsed; refusing crewmate/scout spawn instead of silently dropping the dispatch profile" >&2
     return 1
   }
-  if ! profile=$("$FM_ROOT/bin/fm-dispatch-select.sh" "$default_json"); then
+  candidates_json=$default_json
+  if [ -n "$ARG3" ]; then
+    matched_json=$(printf '%s\n' "$default_json" | jq -ce --arg harness "$ARG3" '
+      (if type == "array" then . else [.] end)
+      | map(select(
+          (type != "object")
+          or ((.harness | type) != "string")
+          or (.harness == $harness)
+        ))
+    ') || {
+      echo "error: config/crew-dispatch.json default could not be parsed; refusing crewmate/scout spawn instead of silently dropping the dispatch profile" >&2
+      return 1
+    }
+    if [ "$(printf '%s\n' "$matched_json" | jq -r 'length')" -gt 0 ]; then
+      candidates_json=$matched_json
+    fi
+  fi
+  if ! profile=$("$FM_ROOT/bin/fm-dispatch-select.sh" "$candidates_json"); then
     echo "error: config/crew-dispatch.json default profile could not be resolved; refusing crewmate/scout spawn instead of silently dropping the dispatch profile" >&2
     return 1
   fi
@@ -608,61 +711,6 @@ secondmate_registry_value() {
   esac
   [ -n "$value" ] || return 1
   printf '%s\n' "$value"
-}
-
-shell_quote() {
-  printf "'"
-  printf '%s' "$1" | sed "s/'/'\\\\''/g"
-  printf "'"
-}
-
-model_flag_for_harness() {
-  local harness=$1 model=$2
-  [ -n "$model" ] && [ "$model" != default ] || return 0
-  case "$harness" in
-    claude|codex|opencode|pi|grok)
-      printf -- '--model %s ' "$(shell_quote "$model")"
-      ;;
-  esac
-}
-
-effort_flag_for_harness() {
-  local harness=$1 effort=$2
-  [ -n "$effort" ] && [ "$effort" != default ] || return 0
-  case "$harness" in
-    claude)
-      case "$effort" in
-        low|medium|high|xhigh|max) printf -- '--effort %s ' "$(shell_quote "$effort")" ;;
-      esac
-      ;;
-    codex)
-      # The installed codex config schema uses model_reasoning_effort, and the
-      # bundled model catalog advertises low|medium|high|xhigh. Omit max rather
-      # than passing an unsupported value.
-      case "$effort" in
-        low|medium|high|xhigh) printf -- '-c %s ' "$(shell_quote "model_reasoning_effort=\"$effort\"")" ;;
-      esac
-      ;;
-    grok)
-      # grok exposes both --effort and --reasoning-effort; firstmate's profile
-      # axis is the reasoning knob. As of grok 0.2.99, --reasoning-effort accepts
-      # only low|medium|high and rejects both xhigh and max, so omit those rather
-      # than passing a known-bad value.
-      case "$effort" in
-        low|medium|high) printf -- '--reasoning-effort %s ' "$(shell_quote "$effort")" ;;
-      esac
-      ;;
-    pi)
-      # Pi 0.80.6 accepts the full shared effort vocabulary, including max, through
-      # its --thinking flag.
-      case "$effort" in
-        low|medium|high|xhigh|max) printf -- '--thinking %s ' "$(shell_quote "$effort")" ;;
-      esac
-      ;;
-    # opencode's interactive `opencode --prompt` launch has a verified --model
-    # flag but no verified effort flag. Its `opencode run --variant` flag belongs
-    # to a different, non-interactive launch mode, so fm-spawn does not pass it.
-  esac
 }
 
 json_escape() {
