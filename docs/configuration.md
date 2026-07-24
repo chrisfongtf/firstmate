@@ -181,8 +181,10 @@ When the harness token is absent or `default`, secondmate launch falls back thro
 An explicit harness argument to `fm-spawn.sh` still overrides either config file for that spawn only.
 An explicit `--model` or `--effort` overrides the matching token from `config/secondmate-harness`; an explicit harness or raw launch command starts with clean model and effort defaults unless those flags are also passed.
 For crewmate and scout spawns, `fm-spawn.sh` applies the concrete `default` profile from `config/crew-dispatch.json` to each missing harness, model, and effort axis, while explicit per-spawn axes win.
-`fm-spawn.sh` never evaluates natural-language `rules`; when rules exist and no profile axis is explicit, it emits a stderr notice and applies the default profile instead.
+Because dispatch models and accepted effort values are harness-specific, the default's model and effort are inherited only when the resolved harness is the default profile's own harness; an explicit harness that differs from it keeps clean model and effort defaults.
+`fm-spawn.sh` never evaluates natural-language `rules`; when rules exist and any axis was filled from the default, it emits a stderr notice explaining that the rules were skipped.
 If the dispatch file is malformed, has an invalid top-level shape, or its default cannot be resolved, `fm-spawn.sh` refuses the crewmate or scout spawn rather than silently falling back to an unprofiled launch.
+That refusal applies only to spawns that would consult the default: a raw launch command, or a spawn that already pins harness, model, and effort, needs nothing from the file and proceeds with a stderr warning instead, so a broken local file can never strand every crewmate launch.
 When no default is configured, crewmates and scouts use the static `config/crew-harness` fallback.
 The inherited-local-material contract is owned by [`secondmate-provisioning`](../.agents/skills/secondmate-provisioning/SKILL.md); its harness-relevant consequence is that a secondmate's own crewmates use the primary's dispatch profiles and static harness value.
 Those inherited values are defaults and rules only; `fm-spawn` still permits a consciously chosen explicit runtime outside the config.
@@ -194,8 +196,8 @@ For Pi secondmate launches, `fm-spawn.sh` starts Pi with `-e` pointed at the sec
 
 `config/crew-dispatch.json` is an optional local, gitignored file containing natural-language rules that firstmate reads before dispatching a crewmate or scout.
 The shell scripts do not match those rules; firstmate chooses the best matching rule with judgment, resolves that rule directly or through a supported selector, and passes only concrete `--harness`, `--model`, and `--effort` flags to `fm-spawn.sh`.
-When the file exists, `fm-spawn.sh` enforces that contract by refusing crewmate and scout spawns that lack an explicit harness (`--harness`, a positional adapter, or a raw launch command).
-Batch spawns satisfy the same requirement with a shared `--harness`.
+When the file exists, `fm-spawn.sh` backs that contract with the concrete `default` profile only: it fills each axis the spawn left open and never matches rule text, so an intake that skips consultation still lands on the configured default rather than on an unprofiled launch.
+Batch spawns re-exec the single-task path per pair, so a shared `--harness`, `--model`, or `--effort` applies to every pair and the same default fills whatever those flags left open.
 Secondmate spawns are exempt and still resolve through `config/secondmate-harness` and its optional model and effort tokens.
 This section is the single owner of the canonical schema and its per-field semantics; `AGENTS.md` section 4 keeps only the dispatch procedure and points here.
 
@@ -232,7 +234,7 @@ See [`docs/examples/crew-dispatch.json`](examples/crew-dispatch.json) for a star
 When the file exists, bootstrap validates it with `jq`.
 Valid files stay silent by default; with `FM_BOOTSTRAP_VERBOSE_FACTS=1`, bootstrap emits `BOOTSTRAP_INFO: crew dispatch active config/crew-dispatch.json`, one `BOOTSTRAP_INFO:` fact per rule, and one fact for the optional default profile set.
 Malformed JSON, an empty or malformed rule/default array, an unverified harness, an unknown `select`, or an effort value unsupported by that harness is reported as `CREW_DISPATCH: invalid config/crew-dispatch.json - ...`; missing `jq` is reported through the normal `MISSING: jq` install-consent flow.
-Because the spawn backstop is gated by file presence, any fallback path after a missing match, validation error, or missing `jq` still passes a resolved harness explicitly until the file is fixed or removed.
+Because the spawn backstop refuses only spawns that would consult an unusable default, a fallback path after a validation error or missing `jq` keeps working by passing harness, model, and effort explicitly, or a raw launch command, until the file is fixed or removed.
 Secondmate homes inherit this file from the primary, so a secondmate's own crewmates apply the same dispatch profile behavior.
 
 ## Toolchain

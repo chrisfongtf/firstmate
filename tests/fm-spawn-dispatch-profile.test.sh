@@ -185,16 +185,90 @@ test_active_dispatch_profile_fills_partial_explicit_axes() {
   enable_dispatch_profile "$HOME_DIR"
 
   out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" \
+    "$id" "$PROJ_DIR" --harness codex)
+  status=$?
+  expect_code 0 "$status" "explicit harness matching the default should be filled with default model and effort"
+  assert_contains "$out" "contains rules" "filling axes from the default should announce the skipped rules"
+  assert_contains "$out" "spawned $id harness=codex" "spawn did not report the explicit harness"
+  assert_meta_profile "$HOME_DIR/state/$id.meta" codex gpt-5 medium
+  launch=$(cat "$LAUNCH_LOG")
+  assert_contains "$launch" "codex --model 'gpt-5' -c 'model_reasoning_effort=\"medium\"'" \
+    "partial explicit profile did not receive default model and effort flags"
+  pass "explicit harness equal to the default inherits its missing model and effort axes"
+}
+
+test_explicit_other_harness_does_not_inherit_default_model_and_effort() {
+  local rec id out status launch
+  id=profile-cross-harness-z13d
+  rec=$(make_spawn_case profile-cross-harness claude "$id")
+  read_case_record "$rec"
+  enable_dispatch_profile "$HOME_DIR"
+
+  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" \
     "$id" "$PROJ_DIR" --harness claude)
   status=$?
-  expect_code 0 "$status" "explicit harness should be filled with default model and effort"
-  assert_not_contains "$out" "contains rules" "partial explicit profile should not emit the all-axes-skipped notice"
+  expect_code 0 "$status" "explicit harness differing from the default should still spawn"
+  assert_not_contains "$out" "contains rules" "no axis came from the default, so no rules-skipped notice belongs here"
   assert_contains "$out" "spawned $id harness=claude" "spawn did not report the explicit harness"
-  assert_meta_profile "$HOME_DIR/state/$id.meta" claude gpt-5 medium
+  assert_meta_profile "$HOME_DIR/state/$id.meta" claude default default
   launch=$(cat "$LAUNCH_LOG")
-  assert_contains "$launch" "claude --dangerously-skip-permissions --model 'gpt-5' --effort 'medium'" \
-    "partial explicit profile did not receive default model and effort flags"
-  pass "explicit harness wins while missing model and effort axes come from the default"
+  assert_not_contains "$launch" "gpt-5" "codex-specific default model must not reach a claude launch"
+  assert_not_contains "$launch" "--effort" "default effort must not be inherited across harnesses"
+  pass "an explicit harness other than the default's keeps clean model and effort defaults"
+}
+
+test_rules_without_default_falls_back_to_static_crew_harness() {
+  local rec id out status
+  id=profile-no-default-z19
+  rec=$(make_spawn_case profile-no-default claude "$id")
+  read_case_record "$rec"
+  printf '%s\n' '{"rules":[{"when":"current events","use":{"harness":"grok","model":"grok-4","effort":"high"}}]}' \
+    > "$HOME_DIR/config/crew-dispatch.json"
+
+  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
+  status=$?
+  expect_code 0 "$status" "rules without a default should fall back to the static crew harness"
+  assert_contains "$out" "no default profile was configured, so the static crew harness fallback will be used" \
+    "spawn did not explain the static crew harness fallback"
+  assert_contains "$out" "spawned $id harness=claude" "spawn did not use the static config/crew-harness value"
+  assert_meta_profile "$HOME_DIR/state/$id.meta" claude default default
+  pass "a rules-only dispatch file falls back to config/crew-harness instead of refusing the spawn"
+}
+
+test_malformed_dispatch_config_allows_fully_explicit_spawn() {
+  local rec id out status
+  id=profile-malformed-explicit-z20
+  rec=$(make_spawn_case profile-malformed-explicit claude "$id")
+  read_case_record "$rec"
+  printf '%s\n' '{"default":' > "$HOME_DIR/config/crew-dispatch.json"
+
+  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" \
+    "$id" "$PROJ_DIR" --harness codex --model gpt-5 --effort high)
+  status=$?
+  expect_code 0 "$status" "a fully explicit spawn never consults the default and must not be refused"
+  assert_contains "$out" "warning: config/crew-dispatch.json is malformed" \
+    "fully explicit spawn did not warn loudly about the broken dispatch file"
+  assert_contains "$out" "spawned $id harness=codex" "fully explicit spawn did not use its explicit harness"
+  assert_meta_profile "$HOME_DIR/state/$id.meta" codex gpt-5 high
+  pass "a broken dispatch file cannot strand spawns that pin every profile axis"
+}
+
+test_malformed_dispatch_config_allows_raw_launch_command() {
+  local rec id out status launch
+  id=profile-malformed-raw-z21
+  rec=$(make_spawn_case profile-malformed-raw claude "$id")
+  read_case_record "$rec"
+  printf '%s\n' '{"default":' > "$HOME_DIR/config/crew-dispatch.json"
+
+  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" \
+    "$id" "$PROJ_DIR" "custom-agent --flag")
+  status=$?
+  expect_code 0 "$status" "the raw launch escape hatch never consults the default and must not be refused"
+  assert_contains "$out" "warning: config/crew-dispatch.json is malformed" \
+    "raw launch command did not warn loudly about the broken dispatch file"
+  launch=$(cat "$LAUNCH_LOG")
+  [ "$launch" = "custom-agent --flag" ] || fail "raw launch command changed"$'\n'"actual: $launch"
+  pass "a broken dispatch file still allows the raw launch-command escape hatch"
 }
 
 test_active_dispatch_profile_explicit_model_and_effort_win() {
@@ -480,6 +554,8 @@ test_active_dispatch_profile_applies_default_for_ship
 test_active_dispatch_profile_applies_default_for_scout
 test_active_dispatch_profile_allows_explicit_harness
 test_active_dispatch_profile_fills_partial_explicit_axes
+test_explicit_other_harness_does_not_inherit_default_model_and_effort
+test_rules_without_default_falls_back_to_static_crew_harness
 test_active_dispatch_profile_explicit_model_and_effort_win
 test_active_dispatch_profile_allows_positional_harness
 test_active_dispatch_profile_allows_raw_launch_command
@@ -494,6 +570,8 @@ test_pi_threads_model_and_max_effort
 test_quota_selected_default_array_reaches_spawn
 test_batch_forwards_shared_profile_flags
 test_malformed_dispatch_config_refuses_unprofiled_spawn
+test_malformed_dispatch_config_allows_fully_explicit_spawn
+test_malformed_dispatch_config_allows_raw_launch_command
 test_active_dispatch_profile_does_not_block_secondmate_launch
 
 echo "# all fm-spawn-dispatch-profile tests passed"

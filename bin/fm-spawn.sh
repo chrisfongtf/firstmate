@@ -50,11 +50,14 @@
 #   Every single-task invocation holds one task-id-scoped lock across backend
 #   creation through metadata publication, so concurrent same-id spawns serialize
 #   even when they select different backends.
-#   With no harness arg, a crewmate/scout spawn applies the concrete `default` profile
-#   from config/crew-dispatch.json per missing axis. It never evaluates natural-language
-#   `rules`; when rules exist and no profile axis is explicit, it emits a stderr notice
-#   before applying the default. A malformed or selector-invalid dispatch config refuses
-#   the spawn instead of silently falling back to an unprofiled launch. A --secondmate
+#   A crewmate/scout spawn applies the concrete `default` profile from
+#   config/crew-dispatch.json to each axis it did not pin itself, inheriting model and
+#   effort only when the resolved harness is the default's own harness. It never
+#   evaluates natural-language `rules`; when rules exist and any axis was filled from
+#   the default, it emits a stderr notice. A malformed or selector-invalid dispatch
+#   config refuses the spawn instead of silently falling back to an unprofiled launch,
+#   but a raw launch command or a spawn that already pins harness, model, and effort
+#   never consults the default and proceeds with a stderr warning. A --secondmate
 #   spawn is exempt and resolves the SECONDMATE
 #   harness (config/secondmate-harness -> config/crew-harness -> own), so the
 #   secondmate-vs-crewmate split is DURABLE across every respawn (recovery,
@@ -406,39 +409,57 @@ fi
 # Apply only the concrete dispatch default for crewmate and scout spawns. The
 # natural-language rules remain firstmate's responsibility: this path deliberately
 # does not inspect their `when` text or attempt any heuristic match.
+#
+# The default is consulted only when an axis is still missing. A raw launch command
+# is an explicit whole-launch escape hatch, and a spawn that already pins harness,
+# model, and effort needs nothing from the file - both proceed even when the file is
+# unusable, so a typo in this local, hand-edited file can never strand every spawn.
+# Model and effort are inherited only when the resolved harness IS the default's
+# harness: dispatch models and accepted effort vocabularies are harness-specific, so
+# merging them onto a different explicitly chosen harness would build an invalid launch.
 apply_dispatch_default() {
   local file="$CONFIG/crew-dispatch.json" rules_present has_default default_json
-  local profile default_harness default_model default_effort explicit_axes
+  local profile default_harness default_model default_effort
+  local needs_default=1 filled_from_default=0 problem=
   [ "$KIND" != secondmate ] || return 0
   [ -f "$file" ] || return 0
 
+  case "$ARG3" in
+    *' '*) needs_default=0 ;;
+    *)
+      if [ -n "$ARG3" ] && [ "$MODEL_SET" -ne 0 ] && [ "$EFFORT_SET" -ne 0 ]; then
+        needs_default=0
+      fi
+      ;;
+  esac
+
   if ! command -v jq >/dev/null 2>&1; then
-    echo "error: config/crew-dispatch.json is present but jq is unavailable; refusing crewmate/scout spawn instead of silently dropping the dispatch profile" >&2
-    return 1
-  fi
-  if ! jq -e . "$file" >/dev/null 2>&1; then
-    echo "error: config/crew-dispatch.json is malformed; refusing crewmate/scout spawn instead of silently falling back to an unprofiled launch" >&2
-    return 1
-  fi
-  if ! jq -e '
+    problem="config/crew-dispatch.json is present but jq is unavailable"
+  elif ! jq -e . "$file" >/dev/null 2>&1; then
+    problem="config/crew-dispatch.json is malformed"
+  elif ! jq -e '
     type == "object"
     and ((has("rules") | not) or (.rules | type) == "array")
     and ((has("default") | not) or ((.default | type) == "object" or (.default | type) == "array"))
   ' "$file" >/dev/null 2>&1; then
-    echo "error: config/crew-dispatch.json has an invalid top-level rules/default shape; refusing crewmate/scout spawn instead of silently falling back to an unprofiled launch" >&2
+    problem="config/crew-dispatch.json has an invalid top-level rules/default shape"
+  fi
+  if [ -n "$problem" ]; then
+    if [ "$needs_default" -eq 0 ]; then
+      echo "warning: $problem; this spawn pins every profile axis explicitly so it proceeds unprofiled, but no dispatch default can be applied to any spawn until the file is fixed or removed" >&2
+      return 0
+    fi
+    echo "error: $problem; refusing crewmate/scout spawn instead of silently falling back to an unprofiled launch" >&2
     return 1
   fi
 
+  [ "$needs_default" -eq 1 ] || return 0
+
   rules_present=$(jq -r 'has("rules") and (.rules | length > 0)' "$file")
   has_default=$(jq -r 'has("default")' "$file")
-  explicit_axes=0
-  [ "$HARNESS_SET" -eq 0 ] || explicit_axes=1
-  [ "$MODEL_SET" -eq 0 ] || explicit_axes=1
-  [ "$EFFORT_SET" -eq 0 ] || explicit_axes=1
-  [ -z "$ARG3" ] || explicit_axes=1
 
   if [ "$has_default" != true ]; then
-    if [ "$rules_present" = true ] && [ "$explicit_axes" -eq 0 ]; then
+    if [ "$rules_present" = true ]; then
       echo "notice: config/crew-dispatch.json contains rules, but fm-spawn does not evaluate natural-language rules; no default profile was configured, so the static crew harness fallback will be used" >&2
     fi
     return 0
@@ -456,22 +477,21 @@ apply_dispatch_default() {
   default_model=$(printf '%s\n' "$profile" | jq -r '.model // empty')
   default_effort=$(printf '%s\n' "$profile" | jq -r '.effort // empty')
 
-  # A raw launch command is an explicit whole-launch escape hatch and keeps its
-  # existing clean model/effort behavior. Verified harness names still merge the
-  # default's missing model and effort axes even when the harness was explicit.
-  case "$ARG3" in
-    *' '*) return 0 ;;
-  esac
   if [ -z "$ARG3" ]; then
     ARG3=$default_harness
+    filled_from_default=1
   fi
-  if [ "$MODEL_SET" -eq 0 ] && [ -n "$default_model" ]; then
-    MODEL=$default_model
+  if [ "$ARG3" = "$default_harness" ]; then
+    if [ "$MODEL_SET" -eq 0 ] && [ -n "$default_model" ]; then
+      MODEL=$default_model
+      filled_from_default=1
+    fi
+    if [ "$EFFORT_SET" -eq 0 ] && [ -n "$default_effort" ]; then
+      EFFORT=$default_effort
+      filled_from_default=1
+    fi
   fi
-  if [ "$EFFORT_SET" -eq 0 ] && [ -n "$default_effort" ]; then
-    EFFORT=$default_effort
-  fi
-  if [ "$rules_present" = true ] && [ "$explicit_axes" -eq 0 ]; then
+  if [ "$rules_present" = true ] && [ "$filled_from_default" -eq 1 ]; then
     echo "notice: config/crew-dispatch.json contains rules, but fm-spawn does not evaluate natural-language rules; the configured default profile was applied instead" >&2
   fi
 }
@@ -530,10 +550,10 @@ case "$ARG3" in
     done
     ;;
   '')
-    # No explicit harness: resolve from config. A secondmate AGENT launches on the
-    # secondmate harness (config/secondmate-harness -> config/crew-harness -> own);
-    # every other kind uses the crew harness only when no dispatch profile file is
-    # active. Resolving here on every spawn is what makes the split DURABLE - a
+    # No explicit harness and no dispatch default filled one in: resolve from config.
+    # A secondmate AGENT launches on the secondmate harness (config/secondmate-harness
+    # -> config/crew-harness -> own); every other kind uses the crew harness.
+    # Resolving here on every spawn is what makes the split DURABLE - a
     # respawn (recovery, /updatefirstmate, restart) re-resolves, so
     # config/secondmate-harness keeps governing secondmate launches across restarts.
     # The launch_template lookup below is the unverified-adapter guard for both
@@ -542,10 +562,6 @@ case "$ARG3" in
       HARNESS=$("$FM_ROOT/bin/fm-harness.sh" secondmate)
       harness_src='config/secondmate-harness (falling back to config/crew-harness)'
     else
-      if [ -f "$CONFIG/crew-dispatch.json" ]; then
-        echo "error: config/crew-dispatch.json is active - pass an explicit harness resolved from the dispatch rules (the consultation backstop, so the rules are never silently skipped)." >&2
-        exit 1
-      fi
       HARNESS=$("$FM_ROOT/bin/fm-harness.sh" crew)
       harness_src='config/crew-harness'
     fi
