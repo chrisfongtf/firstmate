@@ -260,19 +260,38 @@ enable_mixed_harness_default_array() {
 }
 
 # Quota that makes the unfiltered selector prefer the pi/anthropic candidate, so any
-# run that inherits codex axes proves the harness filter ran before selection.
+# run that inherits codex axes proves the harness filter ran before selection. Every
+# invocation is recorded so a test can assert the quota path was never reached.
 make_pi_favouring_quota_bin() {
   local case_dir=$1 quota="$1/quota.json"
   cat > "$quota" <<'JSON'
 {"schemaVersion":2,"providers":[{"provider":"claude","state":{"status":"fresh"},"windows":[{"id":"five_hour","kind":"session","percentRemaining":90}]},{"provider":"codex","state":{"status":"fresh"},"windows":[{"id":"five_hour","kind":"session","percentRemaining":10}]}]}
 JSON
+  : > "$case_dir/quota-calls.log"
   cat > "$case_dir/quota-axi" <<JSON
 #!/usr/bin/env bash
+printf 'called\n' >> '$case_dir/quota-calls.log'
 cat '$quota'
 JSON
   chmod +x "$case_dir/quota-axi"
   printf '\000\000\000\000' > "$case_dir/random"
   printf '%s\n' "$case_dir/quota-axi"
+}
+
+make_hanging_quota_bin() {
+  local case_dir=$1
+  cat > "$case_dir/quota-axi" <<'SH'
+#!/usr/bin/env bash
+sleep 60
+SH
+  chmod +x "$case_dir/quota-axi"
+  printf '\000\000\000\000' > "$case_dir/random"
+  printf '%s\n' "$case_dir/quota-axi"
+}
+
+assert_no_quota_calls() {
+  local case_dir=$1 message=$2
+  [ ! -s "$case_dir/quota-calls.log" ] || fail "$message"
 }
 
 test_pinned_harness_filters_mixed_default_array_deterministically() {
@@ -298,6 +317,8 @@ test_pinned_harness_filters_mixed_default_array_deterministically() {
     assert_not_contains "$launch" "anthropic/claude-sonnet-5" \
       "a non-matching default entry's model must never reach the launch"
   done
+  assert_no_quota_calls "$CASE_DIR" \
+    "filtering to one candidate leaves no real choice, so quota selection must not run"
   pass "a pinned harness filters a mixed default array to its own profile on every run"
 }
 
@@ -323,7 +344,69 @@ test_pinned_harness_absent_from_default_array_inherits_nothing() {
     assert_not_contains "$launch" "anthropic/claude-sonnet-5" \
       "a non-matching default entry's model must never reach the launch"
   done
+  assert_no_quota_calls "$CASE_DIR" \
+    "nothing could be inherited, so the selector and its quota call must be skipped"
   pass "a pinned harness with no matching default candidate inherits nothing on every run"
+}
+
+test_single_object_default_resolves_without_quota_selection() {
+  local rec id out status quota_axi
+  id=profile-single-object-z26
+  rec=$(make_spawn_case profile-single-object claude "$id")
+  read_case_record "$rec"
+  enable_dispatch_profile "$HOME_DIR"
+  quota_axi=$(make_pi_favouring_quota_bin "$CASE_DIR")
+
+  out=$(FM_DISPATCH_RANDOM_SOURCE="$CASE_DIR/random" FM_DISPATCH_QUOTA_AXI="$quota_axi" \
+    run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
+  status=$?
+  expect_code 0 "$status" "a single-object default should resolve directly"
+  assert_contains "$out" "spawned $id harness=codex" "single-object default was not applied"
+  assert_meta_profile "$HOME_DIR/state/$id.meta" codex gpt-5 medium
+  assert_no_quota_calls "$CASE_DIR" "a single-object default is not a choice, so quota selection must not run"
+  pass "a single-object default resolves with no quota selection at all"
+}
+
+test_fully_pinned_spawn_never_reaches_quota_selection() {
+  local rec id out status quota_axi
+  id=profile-pinned-noquota-z27
+  rec=$(make_spawn_case profile-pinned-noquota claude "$id")
+  read_case_record "$rec"
+  enable_mixed_harness_default_array "$HOME_DIR"
+  quota_axi=$(make_pi_favouring_quota_bin "$CASE_DIR")
+
+  out=$(FM_DISPATCH_RANDOM_SOURCE="$CASE_DIR/random" FM_DISPATCH_QUOTA_AXI="$quota_axi" \
+    run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" \
+    "$id" "$PROJ_DIR" --harness codex --model gpt-5 --effort high)
+  status=$?
+  expect_code 0 "$status" "a fully pinned spawn should not consult the default at all"
+  assert_meta_profile "$HOME_DIR/state/$id.meta" codex gpt-5 high
+  assert_no_quota_calls "$CASE_DIR" "a fully pinned spawn must never trigger quota selection"
+  pass "a fully pinned spawn never reaches quota selection"
+}
+
+test_dispatch_selection_timeout_falls_back_to_first_candidate() {
+  local rec id out status launch quota_axi
+  id=profile-select-timeout-z28
+  rec=$(make_spawn_case profile-select-timeout claude "$id")
+  read_case_record "$rec"
+  enable_mixed_harness_default_array "$HOME_DIR"
+  quota_axi=$(make_hanging_quota_bin "$CASE_DIR")
+
+  out=$(FM_SPAWN_DISPATCH_TIMEOUT=1 FM_DISPATCH_RANDOM_SOURCE="$CASE_DIR/random" \
+    FM_DISPATCH_QUOTA_AXI="$quota_axi" \
+    run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
+  status=$?
+  expect_code 0 "$status" "a quota hang must never refuse the spawn"
+  assert_contains "$out" "default selection timed out after 1s" \
+    "the bounded selection did not report its timeout"
+  assert_contains "$out" "spawned $id harness=codex" \
+    "the timeout fallback did not use the first configured candidate"
+  assert_meta_profile "$HOME_DIR/state/$id.meta" codex gpt-5.5 medium
+  launch=$(cat "$LAUNCH_LOG")
+  assert_contains "$launch" "codex --model 'gpt-5.5' -c 'model_reasoning_effort=\"medium\"'" \
+    "the timeout fallback profile did not reach the launch"
+  pass "a hanging quota command times out into the deterministic first candidate"
 }
 
 test_malformed_dispatch_config_allows_pinned_opencode_without_effort() {
@@ -626,6 +709,29 @@ test_batch_forwards_shared_profile_flags() {
   pass "batch dispatch forwards shared --harness, --model, and --effort to every pair"
 }
 
+test_batch_applies_one_identical_default_profile_to_every_pair() {
+  local rec id1 id2 out status quota_axi calls
+  id1=profile-batch-array-a-z29
+  id2=profile-batch-array-b-z30
+  rec=$(make_spawn_case profile-batch-array claude "$id1" "$id2")
+  read_case_record "$rec"
+  enable_mixed_harness_default_array "$HOME_DIR"
+  quota_axi=$(make_pi_favouring_quota_bin "$CASE_DIR")
+
+  out=$(FM_DISPATCH_RANDOM_SOURCE="$CASE_DIR/random" FM_DISPATCH_QUOTA_AXI="$quota_axi" \
+    run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" \
+    "$id1=$PROJ_DIR" "$id2=$PROJ_DIR")
+  status=$?
+  expect_code 0 "$status" "batch spawn against an array default should succeed"
+  assert_contains "$out" "spawned $id1 harness=pi" "first batch pair did not use the resolved default"
+  assert_contains "$out" "spawned $id2 harness=pi" "second batch pair did not use the resolved default"
+  assert_meta_profile "$HOME_DIR/state/$id1.meta" pi anthropic/claude-sonnet-5 medium
+  assert_meta_profile "$HOME_DIR/state/$id2.meta" pi anthropic/claude-sonnet-5 medium
+  calls=$(wc -l < "$CASE_DIR/quota-calls.log" | tr -d '[:space:]')
+  [ "$calls" = 1 ] || fail "batch should resolve the dispatch default exactly once; quota-axi ran $calls times"
+  pass "a batch resolves the dispatch default once and gives every pair the identical profile"
+}
+
 test_malformed_dispatch_config_refuses_unprofiled_spawn() {
   local rec id out status
   id=profile-malformed-z18
@@ -681,7 +787,11 @@ test_pi_threads_model_and_max_effort
 test_quota_selected_default_array_reaches_spawn
 test_pinned_harness_filters_mixed_default_array_deterministically
 test_pinned_harness_absent_from_default_array_inherits_nothing
+test_single_object_default_resolves_without_quota_selection
+test_fully_pinned_spawn_never_reaches_quota_selection
+test_dispatch_selection_timeout_falls_back_to_first_candidate
 test_batch_forwards_shared_profile_flags
+test_batch_applies_one_identical_default_profile_to_every_pair
 test_malformed_dispatch_config_refuses_unprofiled_spawn
 test_malformed_dispatch_config_allows_fully_explicit_spawn
 test_malformed_dispatch_config_allows_pinned_opencode_without_effort

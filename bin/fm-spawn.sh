@@ -59,7 +59,15 @@
 #   default, it emits a stderr notice. A malformed or selector-invalid dispatch
 #   config refuses the spawn instead of silently falling back to an unprofiled launch,
 #   but a raw launch command or a spawn that already pins every axis its harness can
-#   use never consults the default and proceeds with a stderr warning. A --secondmate
+#   use never consults the default and proceeds with a stderr warning.
+#   fm-dispatch-select.sh runs only when the candidate set is still a real choice -
+#   several profiles on the harness that will actually launch - so a single-profile
+#   default, a fully pinned spawn, and a pinned harness no default candidate matches
+#   all resolve with zero quota I/O. That selection is resolved BEFORE the task lock
+#   is taken and is bounded by FM_SPAWN_DISPATCH_TIMEOUT (default 20 seconds); a
+#   timeout or any non-validation selector failure falls back to the first configured
+#   candidate rather than refusing the spawn, matching fm-dispatch-select.sh's own
+#   rule that quota trouble never blocks dispatch. A --secondmate
 #   spawn is exempt and resolves the SECONDMATE
 #   harness (config/secondmate-harness -> config/crew-harness -> own), so the
 #   secondmate-vs-crewmate split is DURABLE across every respawn (recovery,
@@ -92,6 +100,9 @@
 #     fm-spawn.sh fix-a-k3=projects/foo add-b-q7=projects/bar [--scout]
 #   Each pair re-execs this script in single-task mode, so the single path stays the only
 #   source of truth; shared --scout/--harness/--model/--effort/--backend applies to every pair.
+#   The dispatch default is resolved ONCE here and forwarded as concrete shared axes with
+#   FM_SPAWN_DISPATCH_DEFAULT_RESOLVED=1, so every pair in a batch launches the identical
+#   profile and one quota selection covers the whole batch.
 #   The loop lives here, in bash, so callers never hand-write a
 #   multi-task shell loop (the tool shell is zsh, which does not word-split unquoted
 #   $vars and silently breaks ad-hoc `for ... in $pairs` loops).
@@ -340,74 +351,6 @@ spawn_herdr_presentation_order_lock_release() {
   fm_lock_release "$HERDR_PRESENTATION_ORDER_LOCK" || true
 }
 
-# Batch dispatch (see header): when the first positional is an `id=repo` pair, treat every
-# positional as one and spawn each by re-execing this script in single-task mode. We use
-# the FM_ROOT path (not $0) so it works whatever cwd or relative path invoked us, and reuse
-# the single path verbatim. A failed pair is reported and skipped; the rest still launch;
-# exit is non-zero if any pair failed. Single-task invocations never carry an '=' in arg
-# one (task ids are bare slugs), so they fall straight through to the logic below.
-idpart=${POS[0]:-}
-idpart=${idpart%%=*}
-if [ "${#POS[@]}" -gt 0 ] && [ "${POS[0]}" != "$idpart" ] && case "$idpart" in */*) false ;; *) true ;; esac; then
-  rc=0
-  shared_args=()
-  [ -z "$HARNESS_ARG" ] || shared_args+=(--harness "$HARNESS_ARG")
-  [ -z "$MODEL" ] || shared_args+=(--model "$MODEL")
-  [ -z "$EFFORT" ] || shared_args+=(--effort "$EFFORT")
-  [ -z "$BACKEND_ARG" ] || shared_args+=(--backend "$BACKEND_ARG")
-  for pair in "${POS[@]}"; do
-    case "$pair" in
-      *=*) : ;;
-      *) echo "error: batch dispatch expects every argument as id=repo; got '$pair'" >&2; rc=2; continue ;;
-    esac
-    if [ "$KIND" = secondmate ]; then
-      echo "error: batch dispatch does not support --secondmate; spawn each secondmate explicitly" >&2
-      rc=2
-      continue
-    elif [ "$KIND" = scout ]; then
-      if FM_SPAWN_NO_GUARD=1 "$FM_ROOT/bin/fm-spawn.sh" "${pair%%=*}" "${pair#*=}" "${shared_args[@]+"${shared_args[@]}"}" --scout; then :; else echo "batch: FAILED to spawn ${pair%%=*} (${pair#*=})" >&2; rc=1; fi
-    else
-      if FM_SPAWN_NO_GUARD=1 "$FM_ROOT/bin/fm-spawn.sh" "${pair%%=*}" "${pair#*=}" "${shared_args[@]+"${shared_args[@]}"}"; then :; else echo "batch: FAILED to spawn ${pair%%=*} (${pair#*=})" >&2; rc=1; fi
-    fi
-  done
-  exit "$rc"
-fi
-ID=${POS[0]}
-fm_task_id_creation_valid "$ID" || { echo "error: invalid task id" >&2; exit 2; }
-SPAWN_TASK_LOCK="$STATE/.spawn-$ID.lock"
-if ! fm_lock_try_acquire "$SPAWN_TASK_LOCK"; then
-  echo "error: another spawn is already creating task $ID" >&2
-  exit 1
-fi
-SPAWN_TASK_LOCK_HELD=1
-PROJ=
-ARG3=
-FIRSTMATE_HOME=
-
-if [ "$KIND" = secondmate ]; then
-  case "${POS[1]:-}" in
-    ''|claude|codex|opencode|pi|grok)
-      ARG3=${POS[1]:-}
-      ;;
-    *' '*)
-      if [ "${#POS[@]}" -gt 2 ] || [ -d "${POS[1]}" ]; then
-        FIRSTMATE_HOME=${POS[1]}
-        ARG3=${POS[2]:-}
-      else
-        ARG3=${POS[1]}
-      fi
-      ;;
-    *)
-      FIRSTMATE_HOME=${POS[1]}
-      ARG3=${POS[2]:-}
-      ;;
-  esac
-else
-  PROJ=${POS[1]}
-  ARG3=${POS[2]:-}
-fi
-[ -z "$HARNESS_ARG" ] || ARG3=$HARNESS_ARG
-
 shell_quote() {
   printf "'"
   printf '%s' "$1" | sed "s/'/'\\\\''/g"
@@ -481,6 +424,64 @@ harness_uses_effort_axis() {
   return 1
 }
 
+# Quota-aware selection is the only part of dispatch resolution that reaches the
+# network, so it is bounded like every other bootstrap network step and its trouble
+# is never fatal. Exit 2 is the selector's validation verdict on the configured
+# profiles and stays actionable; any other failure is runtime trouble and resolves
+# to the deterministic first candidate instead of refusing the spawn.
+DISPATCH_SELECTED_PROFILE=
+
+dispatch_select_timeout() {
+  case "${FM_SPAWN_DISPATCH_TIMEOUT:-}" in
+    ''|*[!0-9]*) echo 20 ;;
+    *) echo "$FM_SPAWN_DISPATCH_TIMEOUT" ;;
+  esac
+}
+
+dispatch_select_profile() {
+  local candidates=$1 tmp timeout start elapsed pid monitor_was_on status
+  DISPATCH_SELECTED_PROFILE=
+  timeout=$(dispatch_select_timeout)
+  if ! tmp=$(mktemp "${TMPDIR:-/tmp}/fm-dispatch-select.XXXXXX"); then
+    echo "warning: could not create a temporary file for dispatch selection; using the first configured default candidate without quota scoring" >&2
+    return 1
+  fi
+  monitor_was_on=0
+  case $- in *m*) monitor_was_on=1 ;; esac
+  set -m 2>/dev/null || true
+  "$FM_ROOT/bin/fm-dispatch-select.sh" "$candidates" >"$tmp" &
+  pid=$!
+  start=$SECONDS
+  while jobs -r -p | grep -qx "$pid"; do
+    elapsed=$((SECONDS - start))
+    if [ "$elapsed" -ge "$timeout" ]; then
+      kill -TERM "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      [ "$monitor_was_on" -eq 1 ] || set +m 2>/dev/null || true
+      rm -f "$tmp"
+      echo "warning: config/crew-dispatch.json default selection timed out after ${timeout}s; using the first configured default candidate without quota scoring" >&2
+      return 1
+    fi
+    sleep 1
+  done
+  status=0
+  wait "$pid" 2>/dev/null || status=$?
+  [ "$monitor_was_on" -eq 1 ] || set +m 2>/dev/null || true
+  if [ "$status" -eq 0 ]; then
+    DISPATCH_SELECTED_PROFILE=$(cat "$tmp")
+    rm -f "$tmp"
+    [ -n "$DISPATCH_SELECTED_PROFILE" ] || {
+      echo "warning: dispatch selection returned no profile; using the first configured default candidate without quota scoring" >&2
+      return 1
+    }
+    return 0
+  fi
+  rm -f "$tmp"
+  [ "$status" -ne 2 ] || return 2
+  echo "warning: dispatch selection exited $status; using the first configured default candidate without quota scoring" >&2
+  return 1
+}
+
 # Apply only the concrete dispatch default for crewmate and scout spawns. The
 # natural-language rules remain firstmate's responsibility: this path deliberately
 # does not inspect their `when` text or attempt any heuristic match.
@@ -496,11 +497,15 @@ harness_uses_effort_axis() {
 # merging them onto a different explicitly chosen harness would build an invalid
 # launch. When the harness is already pinned, the candidate set handed to the
 # selector is pre-filtered to that harness, so a mixed-harness default array cannot
-# make inheritance depend on which entry quota scoring happened to pick.
+# make inheritance depend on which entry quota scoring happened to pick. A pinned
+# harness that matches no candidate inherits nothing, and a candidate set that
+# collapses to one profile is passed as a bare object; both keep the selector off
+# the quota path entirely, since it could not change the outcome.
 apply_dispatch_default() {
   local file="$CONFIG/crew-dispatch.json" rules_present has_default default_json
-  local candidates_json matched_json profile default_harness default_model default_effort
+  local candidates_json profile default_harness default_model default_effort select_status
   local needs_default=1 filled_from_default=0 problem=
+  [ "${FM_SPAWN_DISPATCH_DEFAULT_RESOLVED:-0}" != 1 ] || return 0
   [ "$KIND" != secondmate ] || return 0
   [ -f "$file" ] || return 0
 
@@ -555,27 +560,35 @@ apply_dispatch_default() {
     echo "error: config/crew-dispatch.json default could not be parsed; refusing crewmate/scout spawn instead of silently dropping the dispatch profile" >&2
     return 1
   }
-  candidates_json=$default_json
-  if [ -n "$ARG3" ]; then
-    matched_json=$(printf '%s\n' "$default_json" | jq -ce --arg harness "$ARG3" '
-      (if type == "array" then . else [.] end)
-      | map(select(
-          (type != "object")
-          or ((.harness | type) != "string")
-          or (.harness == $harness)
-        ))
-    ') || {
-      echo "error: config/crew-dispatch.json default could not be parsed; refusing crewmate/scout spawn instead of silently dropping the dispatch profile" >&2
-      return 1
-    }
-    if [ "$(printf '%s\n' "$matched_json" | jq -r 'length')" -gt 0 ]; then
-      candidates_json=$matched_json
-    fi
-  fi
-  if ! profile=$("$FM_ROOT/bin/fm-dispatch-select.sh" "$candidates_json"); then
+  candidates_json=$(printf '%s\n' "$default_json" | jq -c --arg harness "$ARG3" '
+    (if type == "array" then . else [.] end) as $all
+    | (if $harness == "" then $all
+       else ($all | map(select(
+               (type != "object")
+               or ((.harness | type) != "string")
+               or (.harness == $harness)
+             ))) as $matched
+            | if ($matched | length) == 0 and ($all | length) > 0 then null else $matched end
+       end)
+    | if . == null then null
+      elif length == 1 then .[0]
+      else . end
+  ') || {
+    echo "error: config/crew-dispatch.json default could not be parsed; refusing crewmate/scout spawn instead of silently dropping the dispatch profile" >&2
+    return 1
+  }
+  [ "$candidates_json" != null ] || return 0
+
+  select_status=0
+  dispatch_select_profile "$candidates_json" || select_status=$?
+  if [ "$select_status" -eq 2 ]; then
     echo "error: config/crew-dispatch.json default profile could not be resolved; refusing crewmate/scout spawn instead of silently dropping the dispatch profile" >&2
     return 1
   fi
+  if [ "$select_status" -ne 0 ]; then
+    DISPATCH_SELECTED_PROFILE=$(printf '%s\n' "$candidates_json" | jq -ce 'if type == "array" then .[0] else . end')
+  fi
+  profile=$DISPATCH_SELECTED_PROFILE
   default_harness=$(printf '%s\n' "$profile" | jq -r '.harness')
   default_model=$(printf '%s\n' "$profile" | jq -r '.model // empty')
   default_effort=$(printf '%s\n' "$profile" | jq -r '.effort // empty')
@@ -599,7 +612,79 @@ apply_dispatch_default() {
   fi
 }
 
+# Batch dispatch (see header): when the first positional is an `id=repo` pair, treat every
+# positional as one and spawn each by re-execing this script in single-task mode. We use
+# the FM_ROOT path (not $0) so it works whatever cwd or relative path invoked us, and reuse
+# the single path verbatim. A failed pair is reported and skipped; the rest still launch;
+# exit is non-zero if any pair failed. Single-task invocations never carry an '=' in arg
+# one (task ids are bare slugs), so they fall straight through to the logic below.
+idpart=${POS[0]:-}
+idpart=${idpart%%=*}
+if [ "${#POS[@]}" -gt 0 ] && [ "${POS[0]}" != "$idpart" ] && case "$idpart" in */*) false ;; *) true ;; esac; then
+  rc=0
+  ARG3=$HARNESS_ARG
+  apply_dispatch_default || exit 1
+  shared_args=()
+  [ -z "$ARG3" ] || shared_args+=(--harness "$ARG3")
+  [ -z "$MODEL" ] || shared_args+=(--model "$MODEL")
+  [ -z "$EFFORT" ] || shared_args+=(--effort "$EFFORT")
+  [ -z "$BACKEND_ARG" ] || shared_args+=(--backend "$BACKEND_ARG")
+  export FM_SPAWN_DISPATCH_DEFAULT_RESOLVED=1
+  for pair in "${POS[@]}"; do
+    case "$pair" in
+      *=*) : ;;
+      *) echo "error: batch dispatch expects every argument as id=repo; got '$pair'" >&2; rc=2; continue ;;
+    esac
+    if [ "$KIND" = secondmate ]; then
+      echo "error: batch dispatch does not support --secondmate; spawn each secondmate explicitly" >&2
+      rc=2
+      continue
+    elif [ "$KIND" = scout ]; then
+      if FM_SPAWN_NO_GUARD=1 "$FM_ROOT/bin/fm-spawn.sh" "${pair%%=*}" "${pair#*=}" "${shared_args[@]+"${shared_args[@]}"}" --scout; then :; else echo "batch: FAILED to spawn ${pair%%=*} (${pair#*=})" >&2; rc=1; fi
+    else
+      if FM_SPAWN_NO_GUARD=1 "$FM_ROOT/bin/fm-spawn.sh" "${pair%%=*}" "${pair#*=}" "${shared_args[@]+"${shared_args[@]}"}"; then :; else echo "batch: FAILED to spawn ${pair%%=*} (${pair#*=})" >&2; rc=1; fi
+    fi
+  done
+  exit "$rc"
+fi
+ID=${POS[0]}
+fm_task_id_creation_valid "$ID" || { echo "error: invalid task id" >&2; exit 2; }
+PROJ=
+ARG3=
+FIRSTMATE_HOME=
+
+if [ "$KIND" = secondmate ]; then
+  case "${POS[1]:-}" in
+    ''|claude|codex|opencode|pi|grok)
+      ARG3=${POS[1]:-}
+      ;;
+    *' '*)
+      if [ "${#POS[@]}" -gt 2 ] || [ -d "${POS[1]}" ]; then
+        FIRSTMATE_HOME=${POS[1]}
+        ARG3=${POS[2]:-}
+      else
+        ARG3=${POS[1]}
+      fi
+      ;;
+    *)
+      FIRSTMATE_HOME=${POS[1]}
+      ARG3=${POS[2]:-}
+      ;;
+  esac
+else
+  PROJ=${POS[1]}
+  ARG3=${POS[2]:-}
+fi
+[ -z "$HARNESS_ARG" ] || ARG3=$HARNESS_ARG
+
 apply_dispatch_default || exit 1
+
+SPAWN_TASK_LOCK="$STATE/.spawn-$ID.lock"
+if ! fm_lock_try_acquire "$SPAWN_TASK_LOCK"; then
+  echo "error: another spawn is already creating task $ID" >&2
+  exit 1
+fi
+SPAWN_TASK_LOCK_HELD=1
 
 # The verified launch command per adapter. The knowledge half of each adapter
 # (busy signature, exit command, dialogs, quirks) lives in the harness-adapters skill.
