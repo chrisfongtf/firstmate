@@ -180,7 +180,10 @@ When the harness token is absent or `default`, secondmate launch falls back thro
 `fm-harness.sh secondmate-model` and `fm-harness.sh secondmate-effort` expose only the optional tokens from `config/secondmate-harness`; `config/crew-harness` remains a bare adapter-name file.
 An explicit harness argument to `fm-spawn.sh` still overrides either config file for that spawn only.
 An explicit `--model` or `--effort` overrides the matching token from `config/secondmate-harness`; an explicit harness or raw launch command starts with clean model and effort defaults unless those flags are also passed.
-When `config/crew-dispatch.json` exists, crewmate and scout spawns require an explicit resolved harness instead of automatically falling back to `config/crew-harness`.
+For crewmate and scout spawns, `fm-spawn.sh` applies the concrete `default` profile from `config/crew-dispatch.json` to each missing harness, model, and effort axis, while explicit per-spawn axes win.
+`fm-spawn.sh` never evaluates natural-language `rules`; when rules exist and no profile axis is explicit, it emits a stderr notice and applies the default profile instead.
+If the dispatch file is malformed, has an invalid top-level shape, or its default cannot be resolved, `fm-spawn.sh` refuses the crewmate or scout spawn rather than silently falling back to an unprofiled launch.
+When no default is configured, crewmates and scouts use the static `config/crew-harness` fallback.
 The inherited-local-material contract is owned by [`secondmate-provisioning`](../.agents/skills/secondmate-provisioning/SKILL.md); its harness-relevant consequence is that a secondmate's own crewmates use the primary's dispatch profiles and static harness value.
 Those inherited values are defaults and rules only; `fm-spawn` still permits a consciously chosen explicit runtime outside the config.
 `config/secondmate-harness` is not inherited because secondmates do not launch secondmates.
