@@ -139,6 +139,8 @@ test_active_dispatch_profile_applies_default_for_ship() {
     "spawn did not explain that the default profile was applied"
   assert_not_contains "$out" "harness=grok" "spawn should not evaluate the rule's grok profile"
   assert_contains "$out" "spawned $id harness=codex" "spawn did not report the configured default harness"
+  assert_not_contains "$out" "bin/fm-dispatch-select.sh" \
+    "the backgrounded selector must not leak a shell job-control notification into spawn output"
   assert_meta_profile "$HOME_DIR/state/$id.meta" codex gpt-5 medium
   pass "active crew-dispatch profile applies its default and loudly skips rules for ship spawns"
 }
@@ -683,6 +685,8 @@ JSON
 
   expect_code 0 "$status" "quota-selected default-array profile should reach spawn without explicit axes"
   assert_contains "$out" "selection basis: quota-selected" "spawn did not expose the selector's quota basis"
+  assert_not_contains "$out" "bin/fm-dispatch-select.sh" \
+    "the backgrounded selector must not leak a shell job-control notification into spawn output"
   assert_meta_profile "$HOME_DIR/state/$id.meta" codex gpt-5.5 high
   launch=$(cat "$LAUNCH_LOG")
   assert_contains "$launch" "codex --model 'gpt-5.5' -c 'model_reasoning_effort=\"high\"'" \

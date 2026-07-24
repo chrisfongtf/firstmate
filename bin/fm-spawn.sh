@@ -60,10 +60,11 @@
 #   config refuses the spawn instead of silently falling back to an unprofiled launch,
 #   but a raw launch command or a spawn that already pins every axis its harness can
 #   use never consults the default and proceeds with a stderr warning.
-#   fm-dispatch-select.sh runs only when the candidate set is still a real choice -
-#   several profiles on the harness that will actually launch - so a single-profile
-#   default, a fully pinned spawn, and a pinned harness no default candidate matches
-#   all resolve with zero quota I/O. That selection is resolved BEFORE the task lock
+#   fm-dispatch-select.sh reaches its quota-scoring path only when the candidate set is
+#   still a real choice - several profiles on the harness that will actually launch - so
+#   a single-profile default resolves with zero quota I/O, and a fully pinned spawn or a
+#   pinned harness no default candidate matches skips the selector outright. That
+#   selection is resolved BEFORE the task lock
 #   is taken and is bounded by FM_SPAWN_DISPATCH_TIMEOUT (default 20 seconds); a
 #   timeout or any non-validation selector failure falls back to the first configured
 #   candidate rather than refusing the spawn, matching fm-dispatch-select.sh's own
@@ -438,35 +439,36 @@ dispatch_select_timeout() {
   esac
 }
 
+# The watchdog runs in a subshell so monitor mode - needed only so a hung quota-axi
+# grandchild dies with the process-group kill - stays scoped to it, along with any
+# job-status notification bash writes for the backgrounded selector. Fd 9 carries the
+# selector's own diagnostics out to the real stderr while the subshell's shell-level
+# chatter is discarded. 124 is the timeout sentinel; fm-dispatch-select.sh itself
+# only ever exits 0, 1, or 2.
 dispatch_select_profile() {
-  local candidates=$1 tmp timeout start elapsed pid monitor_was_on status
+  local candidates=$1 tmp timeout status=0
   DISPATCH_SELECTED_PROFILE=
   timeout=$(dispatch_select_timeout)
   if ! tmp=$(mktemp "${TMPDIR:-/tmp}/fm-dispatch-select.XXXXXX"); then
     echo "warning: could not create a temporary file for dispatch selection; using the first configured default candidate without quota scoring" >&2
     return 1
   fi
-  monitor_was_on=0
-  case $- in *m*) monitor_was_on=1 ;; esac
-  set -m 2>/dev/null || true
-  "$FM_ROOT/bin/fm-dispatch-select.sh" "$candidates" >"$tmp" &
-  pid=$!
-  start=$SECONDS
-  while jobs -r -p | grep -qx "$pid"; do
-    elapsed=$((SECONDS - start))
-    if [ "$elapsed" -ge "$timeout" ]; then
-      kill -TERM "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null || true
-      [ "$monitor_was_on" -eq 1 ] || set +m 2>/dev/null || true
-      rm -f "$tmp"
-      echo "warning: config/crew-dispatch.json default selection timed out after ${timeout}s; using the first configured default candidate without quota scoring" >&2
-      return 1
-    fi
-    sleep 1
-  done
-  status=0
-  wait "$pid" 2>/dev/null || status=$?
-  [ "$monitor_was_on" -eq 1 ] || set +m 2>/dev/null || true
+  (
+    set -m 2>/dev/null || true
+    "$FM_ROOT/bin/fm-dispatch-select.sh" "$candidates" >"$tmp" 2>&9 &
+    select_pid=$!
+    select_start=$SECONDS
+    while jobs -r -p | grep -qx "$select_pid"; do
+      if [ "$((SECONDS - select_start))" -ge "$timeout" ]; then
+        kill -TERM "-$select_pid" 2>/dev/null || kill "$select_pid" 2>/dev/null || true
+        wait "$select_pid" 2>/dev/null || true
+        exit 124
+      fi
+      sleep 0.1
+    done
+    wait "$select_pid" 2>/dev/null || exit $?
+    exit 0
+  ) 9>&2 2>/dev/null || status=$?
   if [ "$status" -eq 0 ]; then
     DISPATCH_SELECTED_PROFILE=$(cat "$tmp")
     rm -f "$tmp"
@@ -478,7 +480,11 @@ dispatch_select_profile() {
   fi
   rm -f "$tmp"
   [ "$status" -ne 2 ] || return 2
-  echo "warning: dispatch selection exited $status; using the first configured default candidate without quota scoring" >&2
+  if [ "$status" -eq 124 ]; then
+    echo "warning: config/crew-dispatch.json default selection timed out after ${timeout}s; using the first configured default candidate without quota scoring" >&2
+  else
+    echo "warning: dispatch selection exited $status; using the first configured default candidate without quota scoring" >&2
+  fi
   return 1
 }
 
@@ -629,7 +635,6 @@ if [ "${#POS[@]}" -gt 0 ] && [ "${POS[0]}" != "$idpart" ] && case "$idpart" in *
   [ -z "$MODEL" ] || shared_args+=(--model "$MODEL")
   [ -z "$EFFORT" ] || shared_args+=(--effort "$EFFORT")
   [ -z "$BACKEND_ARG" ] || shared_args+=(--backend "$BACKEND_ARG")
-  export FM_SPAWN_DISPATCH_DEFAULT_RESOLVED=1
   for pair in "${POS[@]}"; do
     case "$pair" in
       *=*) : ;;
@@ -640,9 +645,9 @@ if [ "${#POS[@]}" -gt 0 ] && [ "${POS[0]}" != "$idpart" ] && case "$idpart" in *
       rc=2
       continue
     elif [ "$KIND" = scout ]; then
-      if FM_SPAWN_NO_GUARD=1 "$FM_ROOT/bin/fm-spawn.sh" "${pair%%=*}" "${pair#*=}" "${shared_args[@]+"${shared_args[@]}"}" --scout; then :; else echo "batch: FAILED to spawn ${pair%%=*} (${pair#*=})" >&2; rc=1; fi
+      if FM_SPAWN_NO_GUARD=1 FM_SPAWN_DISPATCH_DEFAULT_RESOLVED=1 "$FM_ROOT/bin/fm-spawn.sh" "${pair%%=*}" "${pair#*=}" "${shared_args[@]+"${shared_args[@]}"}" --scout; then :; else echo "batch: FAILED to spawn ${pair%%=*} (${pair#*=})" >&2; rc=1; fi
     else
-      if FM_SPAWN_NO_GUARD=1 "$FM_ROOT/bin/fm-spawn.sh" "${pair%%=*}" "${pair#*=}" "${shared_args[@]+"${shared_args[@]}"}"; then :; else echo "batch: FAILED to spawn ${pair%%=*} (${pair#*=})" >&2; rc=1; fi
+      if FM_SPAWN_NO_GUARD=1 FM_SPAWN_DISPATCH_DEFAULT_RESOLVED=1 "$FM_ROOT/bin/fm-spawn.sh" "${pair%%=*}" "${pair#*=}" "${shared_args[@]+"${shared_args[@]}"}"; then :; else echo "batch: FAILED to spawn ${pair%%=*} (${pair#*=})" >&2; rc=1; fi
     fi
   done
   exit "$rc"
