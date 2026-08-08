@@ -11,8 +11,9 @@ metadata:
 
 # quota-array-dispatch
 
-This skill is the single owner of the pace-aware profile-array selection procedure.
-`AGENTS.md` section 4 owns the always-loaded intake boundary, load trigger, malformed-config refusal, every-candidate accounting, and strongest-reasoning/tie safety rules.
+This skill is the single owner of the pace-aware profile-array selection procedure, including quota-axi fact collection, every-candidate accounting, strongest-reasoning preservation, and tie handling.
+`AGENTS.md` section 4 owns the always-loaded intake boundary, the load trigger, and the inline stop-and-report rule that survives when this skill is not loaded.
+Malformed dispatch configuration is refused per `docs/configuration.md` "Crew dispatch profiles"; report it rather than selecting around it.
 `harness-adapters` owns harness verification, model/provider discovery, and effort fallback.
 `quota-axi` remains data-only and never recommends a route.
 Do not add a daemon, opaque composite score, routing wrapper, hard-coded model-specific policy, or producer-side route recommendation.

@@ -598,6 +598,79 @@ test_scout_and_secondmate_load_decision_hold_policy() {
   pass "fm-brief.sh: investigation and visual-review completions load the shared decision policy"
 }
 
+# Every scaffold kind must assert its identity at startup: ship and scout
+# briefs bind the worktree's origin to the briefed repo (wrong-repo dispatches
+# are a recorded recurring failure class), and secondmate charters verify the
+# .fm-secondmate-home marker. These greps pin the generated text so a future
+# scaffold edit cannot silently drop the assertions.
+test_repo_identity_assertion_in_all_scaffolds() {
+  local home brief
+  home="$TMP_ROOT/identity-home"
+  mkdir -p "$home/data"
+
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" ident-ship identproj >/dev/null 2>&1
+  brief="$home/data/ident-ship/brief.md"
+  assert_present "$brief" "ship identity brief was not scaffolded"
+  assert_grep "Verify repository identity" "$brief" \
+    "ship brief lost the repository-identity assertion"
+  # shellcheck disable=SC2016 # Literal backticks must remain unexpanded.
+  assert_grep 'must name the `identproj` repository' "$brief" \
+    "ship brief did not bind the identity assertion to the briefed repo"
+  assert_grep "blocked: repo identity mismatch" "$brief" \
+    "ship brief lost the identity-mismatch stop instruction"
+
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" ident-scout identproj --scout >/dev/null 2>&1
+  brief="$home/data/ident-scout/brief.md"
+  assert_present "$brief" "scout identity brief was not scaffolded"
+  assert_grep "Verify repository identity before starting" "$brief" \
+    "scout brief lost the repository-identity assertion"
+  # shellcheck disable=SC2016 # Literal backticks must remain unexpanded.
+  assert_grep 'must name the `identproj` repository' "$brief" \
+    "scout brief did not bind the identity assertion to the briefed repo"
+  assert_grep "blocked: repo identity mismatch" "$brief" \
+    "scout brief lost the identity-mismatch stop instruction"
+
+  FM_HOME="$home" FM_SECONDMATE_CHARTER='domain work' \
+    "$ROOT/bin/fm-brief.sh" ident-sm --secondmate --no-projects >/dev/null 2>&1
+  brief="$home/data/ident-sm/brief.md"
+  assert_present "$brief" "secondmate identity charter was not scaffolded"
+  # shellcheck disable=SC2016 # Literal backticks must remain unexpanded.
+  assert_grep 'the `.fm-secondmate-home` marker must exist at your home root' "$brief" \
+    "secondmate charter lost the home identity marker check"
+  assert_grep "blocked: home identity marker" "$brief" \
+    "secondmate charter lost the marker-missing stop instruction"
+  pass "fm-brief.sh: every scaffold kind asserts its repository or home identity"
+}
+
+# The direct-PR definition of done must demand pasted test evidence and a
+# red-first regression test for bug fixes; claimed-but-never-run tests are a
+# recorded failure class in exactly this mode. The no-mistakes DOD must NOT
+# carry the clause, because that pipeline owns its own test rigor.
+test_direct_pr_dod_requires_test_evidence() {
+  local home brief
+  home="$TMP_ROOT/direct-pr-evidence-home"
+  write_registry "$home"
+
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" evid-direct direct-proj >/dev/null 2>&1
+  brief="$home/data/evid-direct/brief.md"
+  assert_present "$brief" "direct-PR evidence brief was not scaffolded"
+  assert_grep "the exact test command you ran and the tail of its real output" "$brief" \
+    "direct-PR DOD lost the pasted-test-evidence requirement"
+  assert_grep "a claimed test run with no pasted output does not count" "$brief" \
+    "direct-PR DOD lost the no-unevidenced-claims rule"
+  assert_grep "evidence it failed before the fix and passes after it" "$brief" \
+    "direct-PR DOD lost the red-first bug-fix requirement"
+  assert_grep "say so explicitly in the PR body and why" "$brief" \
+    "direct-PR DOD lost the explicit untestable-change escape"
+
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" evid-nm plain-proj >/dev/null 2>&1
+  brief="$home/data/evid-nm/brief.md"
+  assert_present "$brief" "no-mistakes comparison brief was not scaffolded"
+  assert_no_grep "the exact test command you ran and the tail of its real output" "$brief" \
+    "no-mistakes DOD wrongly carries the direct-PR evidence clause (the pipeline owns that rigor)"
+  pass "fm-brief.sh: direct-PR definition of done demands real, red-first test evidence"
+}
+
 # Scout and secondmate paths still scaffold well-formed briefs.
 test_scout_and_secondmate_scaffold() {
   local brief
@@ -634,4 +707,6 @@ test_secondmate_marked_request_reporting_contract
 test_secondmate_directory_paths_are_absolute_and_output_is_stable
 test_pause_verb_override_renders_all_brief_scaffolds
 test_scout_and_secondmate_load_decision_hold_policy
+test_repo_identity_assertion_in_all_scaffolds
+test_direct_pr_dod_requires_test_evidence
 test_scout_and_secondmate_scaffold

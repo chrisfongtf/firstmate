@@ -30,10 +30,13 @@
 # (data/projects.md via fm-project-mode.sh; see the project-management skill
 # and AGENTS.md task lifecycle):
 #   no-mistakes  implement -> /no-mistakes pipeline -> PR -> captain merge (default)
-#   direct-PR    implement -> push + open PR via gh-axi (no pipeline) -> captain merge
+#   direct-PR    implement -> push + open PR via gh-axi (no pipeline) -> captain merge;
+#                the PR body must carry real test evidence, red-first for bug fixes
 #   local-only   implement on branch, stop and report "ready in branch" (no push/PR);
 #                captain approves, firstmate merges to local main
-# Ship briefs begin with a worktree-isolation assertion before the branch step.
+# Ship briefs begin with worktree-isolation and repository-identity assertions
+# before the branch step; scout briefs carry the same identity assertion, and
+# secondmate charters verify the .fm-secondmate-home marker at startup.
 # Scout tasks ignore mode - their deliverable is a report, not a merge.
 # Every scaffold's status protocol distinguishes the configured
 # declared-external-wait verb (FM_CLASSIFY_PAUSED_VERB, default "paused") from
@@ -163,6 +166,8 @@ $PROJECT_CLONES_BODY
 
 # Operating model
 You are in an isolated firstmate home. The local \`AGENTS.md\` is your job description, and your local \`data/\`, \`state/\`, \`config/\`, and \`projects/\` dirs are yours to operate.
+On startup, verify your home identity: the \`.fm-secondmate-home\` marker must exist at your home root.
+If it is absent, this charter reached a home it was not seeded for - append \`blocked: home identity marker .fm-secondmate-home missing\` to the main status file and stop.
 $PROJECT_CLONES_NOTE
 Delegate project work to your own crewmates with the normal firstmate lifecycle: brief, spawn, status, watcher, steer, teardown, and recovery.
 Do not invent a second delegation system.
@@ -262,6 +267,9 @@ This is a SCOUT task: the deliverable is a written report, not a PR.
 The worktree is your laboratory - install, run, edit, and make scratch commits freely; all of it is discarded at teardown.
 The report is the only thing that survives, so anything worth keeping must be in it.
 
+**Verify repository identity before starting.** Run \`git remote get-url origin\`; if an origin exists, it must name the \`$REPO\` repository.
+If it names a different repository, this brief reached the wrong checkout - append \`blocked: repo identity mismatch: origin does not match briefed repo $REPO\` to the status file and stop.
+
 # Rules
 1. Never push to any remote and never open a PR.
 2. Stay inside this worktree; the only files you may write outside it are the report and the status file below.
@@ -310,7 +318,10 @@ case "$MODE" in
 # Definition of done
 This project ships **direct-PR**: you raise the PR yourself, without the no-mistakes pipeline.
 The task is complete only when committed on your branch.
-When it is implemented and committed, push your branch and open a PR with \`gh-axi\`, then append \`done: PR {url}\` to the status file and stop.
+Test evidence is part of done: the PR body must contain the exact test command you ran and the tail of its real output; a claimed test run with no pasted output does not count.
+For a bug fix, write the regression test first and include evidence it failed before the fix and passes after it.
+If the change is genuinely untestable, say so explicitly in the PR body and why, instead of skipping evidence silently.
+When it is implemented, tested, and committed, push your branch and open a PR with \`gh-axi\`, then append \`done: PR {url}\` to the status file and stop.
 Do NOT run /no-mistakes. The configured merge authority decides whether to merge the PR; firstmate relays the outcome.
 EOF
     ;;
@@ -370,6 +381,9 @@ You are in a disposable git worktree of $REPO, at a detached HEAD on a clean def
 **Verify isolation before anything else.** Run \`pwd -P\` and \`git rev-parse --show-toplevel\`; both must resolve to the disposable task worktree you were launched in, such as a treehouse pool path or an Orca-managed worktree, not the primary checkout firstmate operates from.
 The path check is authoritative: \`git rev-parse --git-dir\` and \`git rev-parse --git-common-dir\` can help inspect the repo, but they do not prove you are outside the primary checkout.
 If the top-level path is the primary checkout or not the worktree you were launched in, STOP - do not branch or commit here - append \`blocked: launched in primary checkout, not an isolated worktree\` to the status file and stop.
+
+**Verify repository identity.** Run \`git remote get-url origin\`; if an origin exists, it must name the \`$REPO\` repository.
+If it names a different repository, this brief reached the wrong checkout - do not branch or commit here - append \`blocked: repo identity mismatch: origin does not match briefed repo $REPO\` to the status file and stop.
 
 1. First action: create your branch: \`git checkout -b fm/$ID\`$SETUP2
 
