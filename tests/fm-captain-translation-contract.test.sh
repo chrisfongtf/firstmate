@@ -17,6 +17,7 @@ CODEXAPP="$ROOT/.agents/skills/firstmate-codexapp/SKILL.md"
 FMX="$ROOT/.agents/skills/fmx-respond/SKILL.md"
 UPDATE="$ROOT/.agents/skills/updatefirstmate/SKILL.md"
 AHOY="$ROOT/.agents/skills/ahoy/SKILL.md"
+EXPLAIN_IT="$ROOT/.agents/skills/explain-it/SKILL.md"
 README="$ROOT/README.md"
 
 section_9() {
@@ -157,6 +158,42 @@ test_ahoy_readme_uses_cross_harness_convention() {
   pass "README lists ahoy under the shared cross-harness invocation convention"
 }
 
+test_explain_it_is_internal_and_registered() {
+  assert_present "$EXPLAIN_IT" "explain-it skill is missing"
+  assert_grep 'name: explain-it' "$EXPLAIN_IT" "explain-it skill metadata has the wrong name"
+  assert_grep 'user-invocable: true' "$EXPLAIN_IT" "explain-it skill is not user-invocable"
+  assert_grep '  internal: true' "$EXPLAIN_IT" "explain-it skill is not internal"
+  assert_grep '| `/explain-it`' "$README" "README built-in skills table does not list /explain-it"
+  [ ! -e "$ROOT/skills/explain-it" ] || fail "explain-it must not exist in the public installer-facing skills directory"
+  pass "explain-it is internal, user-invocable, and registered"
+}
+
+test_explain_it_owns_the_requested_report_contract() {
+  assert_grep "most recent work-initiating instruction" "$EXPLAIN_IT" \
+    "explain-it does not define its no-argument scope boundary"
+  assert_grep 'A bare acknowledgement does not start a new window.' "$EXPLAIN_IT" \
+    "explain-it lets an acknowledgement reset its scope"
+  assert_grep 'explain exactly what the captain named' "$EXPLAIN_IT" \
+    "explain-it does not honor an explicit scope"
+  assert_grep 'AGENTS.md` section 9' "$EXPLAIN_IT" \
+    "explain-it does not use the captain-facing translation owner"
+  assert_grep 'visually distinct callout box' "$EXPLAIN_IT" \
+    "explain-it does not require a distinct ELI5 section"
+  assert_grep 'Mark every component as `Modified`, `Added`, `Removed`, or `Unchanged context`' "$EXPLAIN_IT" \
+    "explain-it diagram does not define every component status"
+  assert_grep 'one plain `<details>` element' "$EXPLAIN_IT" \
+    "explain-it does not require collapsible technical details"
+  assert_grep 'data/explain-it/<UTC-timestamp>-<slug>.html' "$EXPLAIN_IT" \
+    "explain-it does not own its report path"
+  assert_grep 'open "<absolute path>"' "$EXPLAIN_IT" \
+    "explain-it does not open the report in the default macOS browser"
+  assert_grep 'Never invoke `lavish`, `lavish-axi`, or a Lavish session' "$EXPLAIN_IT" \
+    "explain-it does not prohibit the excluded report tool"
+  assert_grep '@media (prefers-color-scheme: dark)' "$EXPLAIN_IT" \
+    "explain-it does not require dark-mode support"
+  pass "explain-it owns the requested scope, report, and browser contract"
+}
+
 test_ahoy_owns_only_the_visible_session_recap() {
   assert_grep '[`../bearings/SKILL.md`](../bearings/SKILL.md)' "$AHOY" \
     "first-message fallback does not delegate to Bearings by relative pointer"
@@ -247,5 +284,7 @@ test_outward_facing_skill_points_reference_section_9_owner
 test_section_9_owner_is_not_duplicated_into_skills
 test_ahoy_is_an_internal_user_invocable_skill
 test_ahoy_readme_uses_cross_harness_convention
+test_explain_it_is_internal_and_registered
+test_explain_it_owns_the_requested_report_contract
 test_ahoy_owns_only_the_visible_session_recap
 test_ahoy_user_role_injections_share_one_marker
