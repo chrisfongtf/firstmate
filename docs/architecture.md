@@ -185,6 +185,10 @@ For target project repos shipped through their own no-mistakes pipeline, commits
 The firstmate repo itself is the exception: its `.no-mistakes/` directory is local state, stays gitignored, and is rejected by CI if tracked.
 PR-based task merges go through `bin/fm-pr-merge.sh`, which records `pr=` and any available `pr_head=` through `bin/fm-pr-check.sh` before calling `gh-axi pr merge`.
 The helper requires a full `https://github.com/<owner>/<repo>/pull/<n>` URL, invokes `gh-axi pr merge <n> --repo <owner>/<repo>`, defaults to `--squash`, preserves explicit merge-method flags, and rejects malformed URLs or repo override flags before recording merge state; a well-formed GitLab merge request URL (see [docs/gitlab-merge-watch.md](gitlab-merge-watch.md)) is refused too, explicitly, rather than sent to the wrong forge.
+Before it merges, the helper runs [`bin/fm-pr-base-check.sh`](../bin/fm-pr-base-check.sh) inside the task's recorded `project=` clone, so no merge path can skip that guard.
+The guard fetches the PR head and the compared branches read-only, never changing the caller's checkout, and refuses the merge when a PR commit is reachable from a foreign branch or when a changed file's PR blob equals that branch's blob while differing from the base blob; a failed base-ancestry check alone is reported, not refused.
+It fails closed on an unavailable project clone, a missing branch, unreachable forge data, or an unparseable URL, and only the explicit `--override-pr-base-check` flag lets a merge proceed after a guard failure.
+That script's header owns its flags, default `--against main` comparison set, and exact output shape.
 Teardown is fail-closed for ship worktrees: dirty worktrees refuse, and committed work must be landed before the worktree is returned.
 [`bin/fm-teardown.sh`](../bin/fm-teardown.sh)'s header owns the landed-work proofs, PR-discovery fallback, and stale-lock recovery procedure.
 
