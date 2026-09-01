@@ -73,6 +73,25 @@ test_ship_modes_generate_clean_briefs() {
   pass "fm-brief.sh: no-mistakes/direct-PR/local-only briefs generate cleanly"
 }
 
+test_ship_setup_uses_preflight_base_placeholder() {
+  local home id brief
+  home="$TMP_ROOT/base-setup-home"
+  mkdir -p "$home/data"
+  id="brief-base-setup-a3"
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" "$id" some-proj >/dev/null 2>&1
+  brief="$home/data/$id/brief.md"
+  assert_present "$brief" "base setup brief was not scaffolded"
+  assert_grep "at the base named in the brief's Preflight section" "$brief" \
+    "ship setup must identify the preflight base instead of the default branch"
+  assert_no_grep "detached HEAD on a clean default branch" "$brief" \
+    "ship setup must not describe the default branch as the starting point"
+  assert_grep "git checkout -b fm/$id {BASE}" "$brief" \
+    "ship setup must carry the firstmate replacement point for the exact base ref"
+  assert_grep "For a continuation task, firstmate replaces this step with the existing branch checkout" "$brief" \
+    "ship setup must preserve continuation branch work"
+  pass "fm-brief: ship setup names the preflight base and preserves continuation replacement"
+}
+
 test_faster_paths_use_configured_authority_without_stacked_review() {
   local home id brief
   home="$TMP_ROOT/configured-authority-home"
@@ -344,6 +363,7 @@ test_scout_and_secondmate_scaffold() {
 test_script_parses
 test_help_includes_entire_header
 test_ship_modes_generate_clean_briefs
+test_ship_setup_uses_preflight_base_placeholder
 test_faster_paths_use_configured_authority_without_stacked_review
 test_no_mistakes_dod_wording
 test_ship_project_memory_wording
