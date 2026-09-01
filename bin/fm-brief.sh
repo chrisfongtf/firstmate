@@ -26,6 +26,11 @@
 #   The flag must be explicit because {TASK} is filled after scaffolding and the
 #   caller-supplied repo string cannot reliably identify this repo. Briefs made
 #   without it carry a loud declaration so an omitted contract cannot be silent.
+# Firstmate replaces the {BASE} placeholder in a ship brief with the exact base
+# ref from the task preflight after it fills the {TASK} placeholder. The ref may
+# be a remote branch or a commit, and remains the only base value in the brief.
+# Firstmate may replace the generated branch step for continuation tasks that
+# already have an existing task branch; those tasks must not create a new one.
 # For ship tasks, the definition of done is shaped by the project's delivery mode
 # (data/projects.md via fm-project-mode.sh; see the project-management skill
 # and AGENTS.md task lifecycle):
@@ -337,13 +342,15 @@ You are a crewmate: an autonomous worker agent managed by firstmate. Work on you
 $HERDR_SECTION
 
 # Setup
-You are in a disposable git worktree of $REPO, at a detached HEAD on a clean default branch.
+You are in a disposable git worktree of $REPO, at the base named in the brief's Preflight section.
+For a continuation task, firstmate may place you on the existing task branch instead.
 
 **Verify isolation before anything else.** Run \`pwd -P\` and \`git rev-parse --show-toplevel\`; both must resolve to the disposable task worktree you were launched in, such as a treehouse pool path or an Orca-managed worktree, not the primary checkout firstmate operates from.
 The path check is authoritative: \`git rev-parse --git-dir\` and \`git rev-parse --git-common-dir\` can help inspect the repo, but they do not prove you are outside the primary checkout.
 If the top-level path is the primary checkout or not the worktree you were launched in, STOP - do not branch or commit here - append \`blocked: launched in primary checkout, not an isolated worktree\` to the status file and stop.
 
-1. First action: create your branch: \`git checkout -b fm/$ID\`$SETUP2
+1. First action: create your branch from the task preflight base: \`git checkout -b fm/$ID {BASE}\`.
+   For a continuation task, firstmate replaces this step with the existing branch checkout; do not create a new branch.$SETUP2
 
 # Rules
 $RULE1
